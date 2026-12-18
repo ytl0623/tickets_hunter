@@ -4,6 +4,7 @@
 
 import asyncio
 import base64
+import json
 import re
 import time
 
@@ -14,8 +15,11 @@ except Exception:
 
 import util
 from nodriver_common import (
+    asyncio_sleep_with_pause_check,
     check_and_handle_pause,
     nodriver_current_url_safe,
+    nodriver_wait_for_js_condition,
+    nodriver_wait_for_url_change,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
@@ -450,11 +454,12 @@ async def nodriver_funone_date_auto_select(tab, url, config_dict):
             return false;
         }})()
         '''
+        pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
         clicked = await tab.evaluate(click_session_js)
 
         if clicked:
             debug.log(f"[FUNONE] Session {target_index} next button clicked")
-            await tab.sleep(0.5)
+            await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=0.8, interval=0.05)
             return True
 
         return False
@@ -1246,7 +1251,8 @@ async def nodriver_funone_captcha_handler(tab, config_dict):
             retry_count = _state.get("ocr_retry_count", 0)
 
             # First attempt with current image
-            ocr_result = await nodriver_funone_ocr_captcha(tab, config_dict, captcha_info.get('base64Data'))
+            prev_base64 = captcha_info.get('base64Data') or ''
+            ocr_result = await nodriver_funone_ocr_captcha(tab, config_dict, prev_base64)
             if ocr_result:
                 _state["ocr_retry_count"] = 0
                 return True
@@ -1263,28 +1269,37 @@ async def nodriver_funone_captcha_handler(tab, config_dict):
                     debug.log("[FUNONE OCR] Could not reload captcha")
                     break
 
-                # Wait for new image to load
-                await asyncio.sleep(0.5)
-
-                # Get new captcha image
-                new_captcha_js = '''
-                (function() {
+                # Stage 7: poll until vCode img.src changes instead of fixed 0.5s dead wait
+                prev_src_js = json.dumps(prev_base64)
+                new_info = await nodriver_wait_for_js_condition(tab, f'''
+                (function() {{
                     const img = document.querySelector('img[alt="vCode"]');
-                    if (img && img.src && img.src.startsWith('data:image')) {
-                        return { base64Data: img.src };
-                    }
+                    if (img && img.src && img.src.startsWith('data:image') && img.src !== {prev_src_js}) {{
+                        return {{ base64Data: img.src }};
+                    }}
                     return null;
-                })()
-                '''
-                new_info = await tab.evaluate(new_captcha_js)
+                }})()
+                ''', config_dict, timeout=0.8, interval=0.05)
+                if not new_info:
+                    # Fallback read if src stayed identical or timed out
+                    new_info = await tab.evaluate('''
+                    (function() {
+                        const img = document.querySelector('img[alt="vCode"]');
+                        if (img && img.src && img.src.startsWith('data:image')) {
+                            return { base64Data: img.src };
+                        }
+                        return null;
+                    })()
+                    ''')
                 new_info = util.parse_nodriver_result(new_info)
 
                 if not new_info or not isinstance(new_info, dict) or not new_info.get('base64Data'):
                     debug.log("[FUNONE OCR] Could not get new captcha image")
                     continue
 
+                prev_base64 = new_info.get('base64Data')
                 # Retry OCR with new image
-                ocr_result = await nodriver_funone_ocr_captcha(tab, config_dict, new_info.get('base64Data'))
+                ocr_result = await nodriver_funone_ocr_captcha(tab, config_dict, prev_base64)
                 if ocr_result:
                     _state["ocr_retry_count"] = 0
                     return True
@@ -2057,9 +2072,11 @@ async def nodriver_funone_main(tab, url, config_dict):
                                 debug.log(f"[FUNONE] Keyword ticket sold out, auto-refreshing, next wait {auto_reload_interval}s...")
                                 _state["qty_sold_out_refreshing"] = True
                             if refresh_clicked:
-                                await asyncio.sleep(auto_reload_interval)
+                                if await asyncio_sleep_with_pause_check(auto_reload_interval, config_dict):
+                                    return tab
                             else:
-                                await asyncio.sleep(auto_reload_interval)
+                                if await asyncio_sleep_with_pause_check(auto_reload_interval, config_dict):
+                                    return tab
                                 # Never reload a POST result (see
                                 # _is_past_ticket_selection).
                                 live_url = await nodriver_current_url_safe(tab)
@@ -2071,29 +2088,29 @@ async def nodriver_funone_main(tab, url, config_dict):
                         return tab
 
                     _state["qty_sold_out_refreshing"] = False
-                    await tab.sleep(0.3)
 
-                    # Check agreements
+                    # Check agreements (brief pause-aware yield instead of 0.3s + 0.2s dead waits)
                     await nodriver_funone_ticket_agree(tab)
-                    await tab.sleep(0.2)
+                    if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                        return tab
 
                     # Step 1 (purchase_choose_ticket_no_map) has no captcha
                     # Directly click purchase button if quantity is set
                     if qty_set:
                         await nodriver_funone_order_submit(tab, config_dict)
                 else:
-                    await tab.sleep(0.5)
-                    # Page should navigate to step 2 after area selection
+                    # Poll for transition to step 2 instead of fixed 0.5s dead wait
+                    await nodriver_wait_for_url_change(tab, url, config_dict, timeout=0.8, interval=0.05)
 
             elif step == 2:
                 # Step 2: Quantity selection
                 # Set ticket number
                 qty_set = await nodriver_funone_assign_ticket_number(tab, config_dict)
-                await tab.sleep(0.3)
 
-                # Check agreements
+                # Check agreements (brief pause-aware yield instead of 0.3s + 0.2s dead waits)
                 await nodriver_funone_ticket_agree(tab)
-                await tab.sleep(0.2)
+                if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                    return tab
 
                 # Handle captcha
                 captcha_done = await nodriver_funone_captcha_handler(tab, config_dict)
@@ -2136,7 +2153,8 @@ async def nodriver_funone_main(tab, url, config_dict):
                 if not area_selected:
                     # Maybe we're already past area selection, try quantity
                     await nodriver_funone_assign_ticket_number(tab, config_dict)
-                    await tab.sleep(0.3)
+                    if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                        return tab
                     await nodriver_funone_ticket_agree(tab)
                     captcha_done = await nodriver_funone_captcha_handler(tab, config_dict)
                     if captcha_done:

@@ -19,15 +19,19 @@ from zendriver import cdp
 
 import util
 from nodriver_common import (
+    asyncio_sleep_with_pause_check,
     cdp_click_at,
     check_and_handle_pause,
     detect_cloudflare_challenge,
     handle_cloudflare_challenge,
     has_turnstile_token_field,
     nodriver_check_checkbox,
+    nodriver_wait_for_js_condition,
+    nodriver_wait_for_url_change,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
+    sleep_with_pause_check,
     solve_turnstile_checkbox,
     wait_for_turnstile_token,
     write_question_to_file,
@@ -1112,9 +1116,10 @@ async def nodriver_kktix_reg_captcha(tab, config_dict, fail_list, registrationsN
                         debug.log(f"Captcha filling retry {retry_count}/{max_retries}")
 
                     try:
-                        # 人類化延遲：0.3-1秒隨機延遲
+                        # Keep anti-bot human-like delay before typing, but make it pause-aware
                         human_delay = random.uniform(0.3, 1.0)
-                        await tab.sleep(human_delay)
+                        if await sleep_with_pause_check(tab, human_delay, config_dict):
+                            return False
 
                         # 填寫驗證碼答案
                         fill_result = await tab.evaluate(f'''
@@ -1155,18 +1160,19 @@ async def nodriver_kktix_reg_captcha(tab, config_dict, fail_list, registrationsN
                         if fill_result and fill_result.get('success'):
                             debug.log(f"Captcha answer filled successfully: {inferred_answer_string}")
 
-                            # 短暫延遲後點擊按鈕
+                            # Keep anti-bot delay before submit, made pause-aware
                             button_delay = random.uniform(0.5, 1.2)
-                            await tab.sleep(button_delay)
+                            if await sleep_with_pause_check(tab, button_delay, config_dict):
+                                return False
 
+                            pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
                             # 點擊下一步按鈕
                             button_click_success = await nodriver_kktix_press_next_button(tab, config_dict)
 
                             if button_click_success:
                                 success = True
-                                # 最終延遲
-                                final_delay = random.uniform(0.75, 1.5)
-                                await tab.sleep(final_delay)
+                                # Poll for URL transition instead of blind 0.75-1.5s dead wait
+                                await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=1.0, interval=0.05)
 
                                 # Not a verdict: the next round rules it out
                                 # only if the page marks it wrong.
@@ -1562,11 +1568,9 @@ async def nodriver_kktix_check_guest_modal(tab, config_dict, force_check=False):
         _state["guest_modal_last_check_time"] = current_time
 
     try:
-        # Only wait on first check (modal typically appears on initial page load)
-        if is_first_check:
-            await asyncio.sleep(random.uniform(0.3, 0.5))
-            if _state:
-                _state["guest_modal_checked"] = True
+        # Query-first: no unconditional 0.3-0.5s dead wait on initial page entry
+        if is_first_check and _state:
+            _state["guest_modal_checked"] = True
 
         # Check if guest modal exists and is visible
         modal_state = await tab.evaluate('''
@@ -1610,8 +1614,15 @@ async def nodriver_kktix_check_guest_modal(tab, config_dict, force_check=False):
 
             if click_result and click_result.get('clicked'):
                 debug.log("[KKTIX GUEST MODAL] Successfully dismissed guest modal")
-                # Wait for modal to close
-                await asyncio.sleep(random.uniform(0.3, 0.5))
+                # Poll until modal hides instead of fixed 0.3-0.5s sleep
+                await nodriver_wait_for_js_condition(tab, '''
+                    (function() {
+                        const modal = document.querySelector('#guestModal');
+                        if (!modal) return true;
+                        const style = window.getComputedStyle(modal);
+                        return style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0;
+                    })()
+                ''', config_dict, timeout=0.5, interval=0.05)
                 is_modal_handled = True
         else:
             if debug.enabled and _state and not _state.get("guest_modal_status_logged", False):
@@ -2147,52 +2158,49 @@ async def nodriver_kktix_press_next_button(tab, config_dict=None):
                 if result.get('processing'):
                     debug.log(f"KKTIX processing: [{button_text}]")
 
-                    # 等待較長時間給 KKTIX 處理
-                    await asyncio.sleep(1.5)
+                    # Poll up to 1.5s for order-page redirect or alert instead of blind 1.5s sleep
+                    proc_deadline = time.monotonic() + 1.5
+                    while time.monotonic() < proc_deadline:
+                        try:
+                            await tab.send(cdp.page.handle_java_script_dialog(accept=True))
+                            debug.log("[KKTIX] Alert dismissed after processing")
+                            break
+                        except Exception:
+                            pass
+                        try:
+                            current_url = await tab.evaluate('window.location.href')
+                            if '/registrations/' in current_url and '-' in current_url and '/new' not in current_url:
+                                debug.log("Processing completed, redirected to order page")
+                                return True
+                        except Exception:
+                            pass
+                        if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                            break
 
-                    # 主動檢查並關閉 alert（備援機制）
-                    try:
-                        await tab.send(cdp.page.handle_java_script_dialog(accept=True))
-                        debug.log("[KKTIX] Alert dismissed after processing")
-                    except:
-                        pass  # 沒有 alert 就忽略
-
-                    try:
-                        # 檢查是否已跳轉到訂單頁面
-                        current_url = await tab.evaluate('window.location.href')
-                        if '/registrations/' in current_url and '-' in current_url and '/new' not in current_url:
-                            debug.log(f"Processing completed, redirected to order page")
-                            return True
-                    except Exception:
-                        pass
-
-                    # 如果還沒跳轉，可能還在處理，返回成功
                     return True
                 else:
                     # 正常的按鈕點擊成功
                     debug.log(f"KKTIX button click successful: [{button_text}]")
 
-                    # 等待頁面處理並檢查是否跳轉
-                    await asyncio.sleep(0.3)  # 給 KKTIX 伺服器時間處理
+                    # Poll up to 0.5s for redirect or alert instead of fixed 0.3s + 0.2s sleep
+                    click_deadline = time.monotonic() + 0.5
+                    while time.monotonic() < click_deadline:
+                        try:
+                            await tab.send(cdp.page.handle_java_script_dialog(accept=True))
+                            debug.log("[KKTIX] Alert dismissed after button click")
+                            break
+                        except Exception:
+                            pass
+                        try:
+                            current_url = await tab.evaluate('window.location.href')
+                            if '/registrations/' in current_url and '-' in current_url and '/new' not in current_url:
+                                debug.log("Button click completed, redirected to order page")
+                                return True
+                        except Exception:
+                            pass
+                        if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                            break
 
-                    # 主動檢查並關閉 alert（備援機制，避免 CDP event handler 未觸發）
-                    try:
-                        await tab.send(cdp.page.handle_java_script_dialog(accept=True))
-                        debug.log("[KKTIX] Alert dismissed after button click")
-                    except:
-                        pass  # 沒有 alert 就忽略
-
-                    try:
-                        # 檢查是否已跳轉到訂單頁面
-                        current_url = await tab.evaluate('window.location.href')
-                        if '/registrations/' in current_url and '-' in current_url and '/new' not in current_url:
-                            debug.log(f"Button click completed, redirected to order page")
-                            return True
-                    except Exception:
-                        pass
-
-                    # 如果沒有跳轉，等待原有時間並返回成功
-                    await asyncio.sleep(0.2)
                     return True
             else:
                 error_msg = result.get('error', 'Unknown error') if result else 'No result'
@@ -2204,14 +2212,15 @@ async def nodriver_kktix_press_next_button(tab, config_dict=None):
                     try:
                         current_url = await tab.evaluate('window.location.href')
                         if '/registrations/' in current_url and '-' in current_url and '/new' not in current_url:
-                            debug.log(f"System processing but already redirected to order page, considered successful")
+                            debug.log("System processing but already redirected to order page, considered successful")
                             return True
                     except Exception:
                         pass
 
-                    # 如果是處理中狀態，等待較長時間再重試
+                    # Pause-aware poll up to 1.0s while processing
                     if 'processing' in error_msg.lower():
-                        await asyncio.sleep(1.0)
+                        pre_url = str(tab.target.url or "") if tab and tab.target else ""
+                        await nodriver_wait_for_url_change(tab, pre_url, config_dict, timeout=1.0, interval=0.05)
 
                     # 繼續重試
                     continue
@@ -2692,15 +2701,17 @@ async def nodriver_kktix_main(tab, url, config_dict):
 
             is_dom_ready = False
             try:
-                html_body = await tab.get_content()
-                #print("html_body:",len(html_body))
-                if html_body:
-                    if len(html_body) > 10240:
-                        if "registrationsNewApp" in html_body:
-                            if CONST_KKTIX_UNRENDERED_TEMPLATE_MARKER not in html_body:
-                                is_dom_ready = True
-            except Exception as exc:
-                #print(exc)
+                # Stage 3: in-browser DOM-ready probe instead of transferring full HTML via get_content() every 50ms
+                marker_js = json.dumps(CONST_KKTIX_UNRENDERED_TEMPLATE_MARKER)
+                is_dom_ready = bool(await tab.evaluate(f'''
+                    (() => {{
+                        const html = document.documentElement ? document.documentElement.outerHTML : '';
+                        return html.length > 10240
+                            && html.includes('registrationsNewApp')
+                            && !html.includes({marker_js});
+                    }})()
+                '''))
+            except Exception:
                 pass
 
             if not is_dom_ready:
@@ -2890,7 +2901,12 @@ async def nodriver_kktix_booking_main(tab, config_dict):
             if info_btn:
                 await info_btn.click()
                 debug.log("[KKTIX BOOKING] Dismissed info modal")
-                await asyncio.sleep(0.5)
+                await nodriver_wait_for_js_condition(tab, '''(function(){
+                    var m = document.querySelector('#infoModal');
+                    if (!m) return true;
+                    var style = window.getComputedStyle(m);
+                    return style.display === 'none' || !m.classList.contains('in');
+                })()''', config_dict, timeout=0.5, interval=0.05)
                 return ret  # Wait for next iteration to process remaining steps
 
         # Step 2: Click confirm seat button to expand dropdown
@@ -2904,7 +2920,10 @@ async def nodriver_kktix_booking_main(tab, config_dict):
             if not is_open:
                 await confirm_btn.click()
                 debug.log("[KKTIX BOOKING] Clicked confirm seat button")
-                await asyncio.sleep(0.3)
+                await nodriver_wait_for_js_condition(tab, '''(function(){
+                    var g = document.querySelector('.btn-group-for-seat');
+                    return !!(g && g.classList.contains('open') && document.querySelector('a[ng-click="done()"]'));
+                })()''', config_dict, timeout=0.5, interval=0.05)
 
             # Step 3: Click done to complete seat selection
             done_btn = await tab.query_selector('a[ng-click="done()"]')

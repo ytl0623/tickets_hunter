@@ -12,6 +12,9 @@ import util
 from nodriver_common import (
     CONST_FROM_TOP_TO_BOTTOM,
     CONST_MAXBOT_ANSWER_ONLINE_FILE,
+    asyncio_sleep_with_pause_check,
+    nodriver_wait_for_js_condition,
+    nodriver_wait_for_url_change,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
@@ -652,7 +655,9 @@ async def nodriver_fami_date_auto_select(tab, config_dict, last_activity_url):
                 debug.log(f"[FAMI DATE] Click error: {str(click_exc)}")
 
         if len(formated_area_list) == 0:
-            await asyncio.sleep(0.5)
+            # Query page type directly (brief 0.05s pause-aware yield if empty)
+            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                return False
 
             page_type = await tab.evaluate('''
                 (function() {
@@ -685,11 +690,12 @@ async def nodriver_fami_date_auto_select(tab, config_dict, last_activity_url):
 
                 auto_reload_page_interval = util.get_reload_interval(config_dict)
                 if auto_reload_page_interval > 0:
-                    await asyncio.sleep(auto_reload_page_interval)
+                    if await asyncio_sleep_with_pause_check(auto_reload_page_interval, config_dict):
+                        return False
 
                 if last_activity_url:
                     await tab.get(last_activity_url)
-                    await asyncio.sleep(0.3)
+                    await nodriver_wait_for_url_change(tab, current_url, config_dict, timeout=0.8, interval=0.05)
 
     except Exception as exc:
         debug.log(f"[FAMI DATE] Error: {str(exc)}")
@@ -713,13 +719,12 @@ async def nodriver_fami_area_auto_select(tab, config_dict, area_keyword_item):
     is_need_refresh = False
     matched_areas = []
 
-    wait_time = random.uniform(0.4, 0.8)
-    await tab.sleep(wait_time)
-
+    # Stage 5: query-first poll for area links instead of unconditional 0.4-0.8s dead wait
     try:
-        formated_area_list_result = await tab.evaluate('''
+        formated_area_list_result = await nodriver_wait_for_js_condition(tab, '''
             (function() {
                 var areas = document.querySelectorAll('div > a.area');
+                if (!areas.length) return null;
                 var result = [];
                 for (var i = 0; i < areas.length; i++) {
                     var area = areas[i];
@@ -737,7 +742,7 @@ async def nodriver_fami_area_auto_select(tab, config_dict, area_keyword_item):
                 }
                 return JSON.stringify(result);
             })()
-        ''')
+        ''', config_dict, timeout=0.8, interval=0.05)
 
         formated_area_list = []
         if formated_area_list_result:
@@ -960,13 +965,10 @@ async def nodriver_fami_ticket_select(tab, config_dict):
             return False
         debug.log(f"[FAMI TICKET] Ticket number {ticket_number} selected on row {target_idx}")
 
-        await asyncio.sleep(0.3)
-
         await nodriver_fami_ticket_agree(tab, config_dict)
 
-        await asyncio.sleep(0.3)
-
-        submit_result = await tab.evaluate('''
+        # Stage 10: poll until auto-seat submit button is enabled instead of 0.3s + 0.3s dead waits
+        submit_result = bool(await nodriver_wait_for_js_condition(tab, '''
             (function() {
                 var btn = document.querySelector('.ts-opts__auto');
                 if (btn && !btn.classList.contains('disabled')) {
@@ -975,7 +977,7 @@ async def nodriver_fami_ticket_select(tab, config_dict):
                 }
                 return false;
             })()
-        ''')
+        ''', config_dict, timeout=0.8, interval=0.05))
 
         if submit_result:
             debug.log("[FAMI TICKET] Submit button clicked")

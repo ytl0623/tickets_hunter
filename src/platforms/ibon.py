@@ -26,9 +26,12 @@ from nodriver_common import (
     nodriver_current_url,
     nodriver_get_captcha_image_from_dom_snapshot,
     nodriver_press_button,
+    nodriver_wait_for_js_condition,
+    nodriver_wait_for_url_change,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
+    sleep_with_pause_check,
     write_question_to_file,
     CONST_FROM_TOP_TO_BOTTOM,
     CONST_MAXBOT_ANSWER_ONLINE_FILE,
@@ -541,9 +544,9 @@ async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
 
     # Step 10: Click button using CDP
     try:
+        pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
         # Scroll into view
         await tab.send(cdp.dom.scroll_into_view_if_needed(node_id=target_button['node_id']))
-        await tab.sleep(0.2)
 
         # Resolve node to RemoteObject
         resolved = await tab.send(cdp.dom.resolve_node(node_id=target_button['node_id']))
@@ -565,7 +568,8 @@ async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
         debug.log(f"[IBON DATE PIERCE] Click result: {result}")
         debug.log("[IBON DATE PIERCE] Button clicked successfully")
 
-        await tab.sleep(0.5)
+        # Stage 4: poll for navigation instead of fixed 0.5s dead wait
+        await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=0.8, interval=0.05)
         return True
 
     except Exception as e:
@@ -875,9 +879,9 @@ async def nodriver_ibon_date_auto_select_domsnapshot(tab, config_dict):
 
         debug.log(f"[IBON DATE] Button node_id: {node_id}")
 
+        pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
         # Scroll element into view
         await tab.send(cdp.dom.scroll_into_view_if_needed(node_id=node_id))
-        await tab.sleep(0.2)
 
         # Use CDP Runtime.callFunctionOn to click button in closed Shadow DOM
         from zendriver.cdp import runtime
@@ -911,7 +915,7 @@ async def nodriver_ibon_date_auto_select_domsnapshot(tab, config_dict):
         if result:
             debug.log("[IBON DATE] Purchase button clicked successfully")
             is_date_assigned = True
-            await tab.sleep(0.5)
+            await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=0.8, interval=0.05)
         else:
             debug.log("[IBON DATE] Click failed")
 
@@ -985,202 +989,202 @@ async def nodriver_ibon_event_area_auto_select(tab, config_dict, area_keyword_it
 
     debug.log("[ibon] 區域選擇開始")
 
-    # Optimized wait for Angular app to fully load (reduced from 2.3-2.7s to 1.0-1.4s)
-    try:
-        import random
-        wait_time = random.uniform(0.6, 0.8)
-        await tab.sleep(wait_time)
-        # Reduced second wait (1.5s -> 0.6s) - total now 1.2-1.4s instead of 2.3-2.7s
-        await tab.sleep(0.6)
-    except:
-        pass
-
-    # Phase 1: Extract all area data using DOMSnapshot (to pierce Shadow DOM if present)
+    # Stage 5: query-first DOMSnapshot poll for Angular area rows
+    # (replaces unconditional 1.2-1.4s double dead wait; avoids multiplying across keywords)
     try:
         from zendriver import cdp
 
-        # Use DOMSnapshot to get flattened page structure
-        documents, strings = await tab.send(cdp.dom_snapshot.capture_snapshot(
-            computed_styles=[],
-            include_paint_order=True,
-            include_dom_rects=True
-        ))
-
         areas_data = []
+        area_deadline = time.monotonic() + 1.4
 
-        if documents and len(documents) > 0:
-            document_snapshot = documents[0]
+        while True:
+            # Use DOMSnapshot to get flattened page structure
+            documents, strings = await tab.send(cdp.dom_snapshot.capture_snapshot(
+                computed_styles=[],
+                include_paint_order=True,
+                include_dom_rects=True
+            ))
 
-            # Extract node information
-            node_names = []
-            node_values = []
-            parent_indices = []
-            attributes_list = []
-            backend_node_ids = []
+            areas_data = []
 
-            if hasattr(document_snapshot, 'nodes'):
-                nodes = document_snapshot.nodes
-                if hasattr(nodes, 'node_name'):
-                    node_names = [strings[i] if isinstance(i, int) and i < len(strings) else str(i)
-                                 for i in nodes.node_name]
-                if hasattr(nodes, 'node_value'):
-                    node_values = [strings[i] if isinstance(i, int) and i >= 0 and i < len(strings) else ''
-                                  for i in nodes.node_value]
-                if hasattr(nodes, 'parent_index'):
-                    parent_indices = list(nodes.parent_index)
-                if hasattr(nodes, 'attributes'):
-                    attributes_list = nodes.attributes
-                if hasattr(nodes, 'backend_node_id'):
-                    backend_node_ids = list(nodes.backend_node_id)
+            if documents and len(documents) > 0:
+                document_snapshot = documents[0]
 
-            # Build children map for traversal
-            children_map = {}
-            for i, parent_idx in enumerate(parent_indices):
-                if parent_idx >= 0:
-                    if parent_idx not in children_map:
-                        children_map[parent_idx] = []
-                    children_map[parent_idx].append(i)
+                # Extract node information
+                node_names = []
+                node_values = []
+                parent_indices = []
+                attributes_list = []
+                backend_node_ids = []
 
-            # Helper function to get attributes as dict
-            def get_attributes_dict(node_index):
-                attrs = {}
-                if node_index < len(attributes_list):
-                    attr_indices = attributes_list[node_index]
-                    for j in range(0, len(attr_indices), 2):
-                        if j + 1 < len(attr_indices):
-                            key_idx = attr_indices[j]
-                            val_idx = attr_indices[j + 1]
-                            key = strings[key_idx] if key_idx < len(strings) else ''
-                            val = strings[val_idx] if val_idx < len(strings) else ''
-                            attrs[key] = val
-                return attrs
+                if hasattr(document_snapshot, 'nodes'):
+                    nodes = document_snapshot.nodes
+                    if hasattr(nodes, 'node_name'):
+                        node_names = [strings[i] if isinstance(i, int) and i < len(strings) else str(i)
+                                     for i in nodes.node_name]
+                    if hasattr(nodes, 'node_value'):
+                        node_values = [strings[i] if isinstance(i, int) and i >= 0 and i < len(strings) else ''
+                                      for i in nodes.node_value]
+                    if hasattr(nodes, 'parent_index'):
+                        parent_indices = list(nodes.parent_index)
+                    if hasattr(nodes, 'attributes'):
+                        attributes_list = nodes.attributes
+                    if hasattr(nodes, 'backend_node_id'):
+                        backend_node_ids = list(nodes.backend_node_id)
 
-            # Helper function to get all text content from node and its children
-            def get_text_content(node_index, depth=0, max_depth=10):
-                if depth > max_depth or node_index >= len(node_names):
-                    return ''
+                # Build children map for traversal
+                children_map = {}
+                for i, parent_idx in enumerate(parent_indices):
+                    if parent_idx >= 0:
+                        if parent_idx not in children_map:
+                            children_map[parent_idx] = []
+                        children_map[parent_idx].append(i)
 
-                text_parts = []
+                # Helper function to get attributes as dict
+                def get_attributes_dict(node_index):
+                    attrs = {}
+                    if node_index < len(attributes_list):
+                        attr_indices = attributes_list[node_index]
+                        for j in range(0, len(attr_indices), 2):
+                            if j + 1 < len(attr_indices):
+                                key_idx = attr_indices[j]
+                                val_idx = attr_indices[j + 1]
+                                key = strings[key_idx] if key_idx < len(strings) else ''
+                                val = strings[val_idx] if val_idx < len(strings) else ''
+                                attrs[key] = val
+                    return attrs
 
-                # If this is a text node, get its value
-                if node_names[node_index] == '#text' and node_index < len(node_values):
-                    text_parts.append(node_values[node_index])
+                # Helper function to get all text content from node and its children
+                def get_text_content(node_index, depth=0, max_depth=10):
+                    if depth > max_depth or node_index >= len(node_names):
+                        return ''
 
-                # Recursively get text from children
-                if node_index in children_map:
-                    for child_idx in children_map[node_index]:
-                        child_text = get_text_content(child_idx, depth + 1, max_depth)
-                        if child_text:
-                            text_parts.append(child_text)
+                    text_parts = []
 
-                return ' '.join(text_parts).strip()
+                    # If this is a text node, get its value
+                    if node_names[node_index] == '#text' and node_index < len(node_values):
+                        text_parts.append(node_values[node_index])
 
-            # Find all TR elements in the table
-            tr_indices = []
-            for i, node_name in enumerate(node_names):
-                if node_name.upper() == 'TR':
-                    tr_indices.append(i)
+                    # Recursively get text from children
+                    if node_index in children_map:
+                        for child_idx in children_map[node_index]:
+                            child_text = get_text_content(child_idx, depth + 1, max_depth)
+                            if child_text:
+                                text_parts.append(child_text)
 
-            # Extract data from each TR
-            area_index = 0
-            tr_count = 0
-            for tr_idx in tr_indices:
-                # Get TR attributes
-                tr_attrs = get_attributes_dict(tr_idx)
-                tr_class = tr_attrs.get('class', '')
+                    return ' '.join(text_parts).strip()
 
-                # Skip header rows (check if parent is THEAD)
-                parent_idx = parent_indices[tr_idx] if tr_idx < len(parent_indices) else -1
-                is_header = False
-                if parent_idx >= 0 and parent_idx < len(node_names):
-                    parent_name = node_names[parent_idx].upper()
-                    if parent_name == 'THEAD':
-                        is_header = True
+                # Find all TR elements in the table
+                tr_indices = []
+                for i, node_name in enumerate(node_names):
+                    if node_name.upper() == 'TR':
+                        tr_indices.append(i)
 
-                if is_header:
-                    continue
+                # Extract data from each TR
+                area_index = 0
+                tr_count = 0
+                for tr_idx in tr_indices:
+                    # Get TR attributes
+                    tr_attrs = get_attributes_dict(tr_idx)
+                    tr_class = tr_attrs.get('class', '')
 
-                is_disabled = 'disabled' in tr_class.lower()
+                    # Skip header rows (check if parent is THEAD)
+                    parent_idx = parent_indices[tr_idx] if tr_idx < len(parent_indices) else -1
+                    is_header = False
+                    if parent_idx >= 0 and parent_idx < len(node_names):
+                        parent_name = node_names[parent_idx].upper()
+                        if parent_name == 'THEAD':
+                            is_header = True
 
-                # Find TD children
-                td_indices = []
-                if tr_idx in children_map:
-                    for child_idx in children_map[tr_idx]:
-                        if node_names[child_idx].upper() == 'TD':
-                            td_indices.append(child_idx)
+                    if is_header:
+                        continue
 
-                # Get backend_node_id for this TR
-                tr_backend_node_id = None
-                if tr_idx < len(backend_node_ids):
-                    tr_backend_node_id = backend_node_ids[tr_idx]
+                    is_disabled = 'disabled' in tr_class.lower()
 
-                tr_count += 1
+                    # Find TD children
+                    td_indices = []
+                    if tr_idx in children_map:
+                        for child_idx in children_map[tr_idx]:
+                            if node_names[child_idx].upper() == 'TD':
+                                td_indices.append(child_idx)
 
-                # Detect "giant TR" pattern (ibon Event page uses 1 TR with all areas)
-                # Pattern: [color, area_name, price, seat_status] x N areas
-                if len(td_indices) > 10:
-                    # Giant TR: loop through TDs in groups of 4
-                    for i in range(0, len(td_indices), 4):
-                        if i + 3 < len(td_indices):
-                            # Extract this group of 4 TDs
-                            td_texts = [
-                                get_text_content(td_indices[i]),     # color
-                                get_text_content(td_indices[i+1]),   # area_name
-                                get_text_content(td_indices[i+2]),   # price
-                                get_text_content(td_indices[i+3])    # seat_status
-                            ]
+                    # Get backend_node_id for this TR
+                    tr_backend_node_id = None
+                    if tr_idx < len(backend_node_ids):
+                        tr_backend_node_id = backend_node_ids[tr_idx]
 
-                            # Skip empty TDs (color-tag TDs may be empty)
+                    tr_count += 1
+
+                    # Detect "giant TR" pattern (ibon Event page uses 1 TR with all areas)
+                    # Pattern: [color, area_name, price, seat_status] x N areas
+                    if len(td_indices) > 10:
+                        # Giant TR: loop through TDs in groups of 4
+                        for i in range(0, len(td_indices), 4):
+                            if i + 3 < len(td_indices):
+                                # Extract this group of 4 TDs
+                                td_texts = [
+                                    get_text_content(td_indices[i]),     # color
+                                    get_text_content(td_indices[i+1]),   # area_name
+                                    get_text_content(td_indices[i+2]),   # price
+                                    get_text_content(td_indices[i+3])    # seat_status
+                                ]
+
+                                # Skip empty TDs (color-tag TDs may be empty)
+                                area_name = td_texts[1].strip()
+                                if len(area_name) == 0:
+                                    continue
+
+                                price = td_texts[2].strip()
+                                seat_text = td_texts[3].strip()
+
+                                # For giant TR, determine disabled from seat_text
+                                # (cannot use TR class since all areas share the same TR)
+                                is_area_disabled = ('已售完' in seat_text)
+
+                                # Build area data object
+                                area_data = {
+                                    'index': area_index,
+                                    'disabled': is_area_disabled,
+                                    'areaName': area_name,
+                                    'price': price,
+                                    'seatText': seat_text,
+                                    'innerHTML': f'<tr><td>{area_name}</td><td>{price}</td><td>{seat_text}</td></tr>',
+                                    'tr_node_index': tr_idx,
+                                    'backend_node_id': tr_backend_node_id
+                                }
+                                areas_data.append(area_data)
+                                area_index += 1
+                    else:
+                        # Standard TR structure: each TR = 1 area
+                        # Expected order: [0]=color, [1]=area_name, [2]=price, [3]=seat_status
+                        td_texts = []
+                        for td_idx in td_indices:
+                            td_text = get_text_content(td_idx)
+                            td_texts.append(td_text)
+
+                        if len(td_texts) >= 4:
                             area_name = td_texts[1].strip()
-                            if len(area_name) == 0:
-                                continue
-
                             price = td_texts[2].strip()
                             seat_text = td_texts[3].strip()
-
-                            # For giant TR, determine disabled from seat_text
-                            # (cannot use TR class since all areas share the same TR)
-                            is_area_disabled = ('已售完' in seat_text)
 
                             # Build area data object
                             area_data = {
                                 'index': area_index,
-                                'disabled': is_area_disabled,
+                                'disabled': is_disabled,
                                 'areaName': area_name,
                                 'price': price,
                                 'seatText': seat_text,
-                                'innerHTML': f'<tr><td>{area_name}</td><td>{price}</td><td>{seat_text}</td></tr>',
+                                'innerHTML': f'<tr class="{tr_class}"><td>{area_name}</td><td>{price}</td><td>{seat_text}</td></tr>',
                                 'tr_node_index': tr_idx,
                                 'backend_node_id': tr_backend_node_id
                             }
                             areas_data.append(area_data)
                             area_index += 1
-                else:
-                    # Standard TR structure: each TR = 1 area
-                    # Expected order: [0]=color, [1]=area_name, [2]=price, [3]=seat_status
-                    td_texts = []
-                    for td_idx in td_indices:
-                        td_text = get_text_content(td_idx)
-                        td_texts.append(td_text)
 
-                    if len(td_texts) >= 4:
-                        area_name = td_texts[1].strip()
-                        price = td_texts[2].strip()
-                        seat_text = td_texts[3].strip()
-
-                        # Build area data object
-                        area_data = {
-                            'index': area_index,
-                            'disabled': is_disabled,
-                            'areaName': area_name,
-                            'price': price,
-                            'seatText': seat_text,
-                            'innerHTML': f'<tr class="{tr_class}"><td>{area_name}</td><td>{price}</td><td>{seat_text}</td></tr>',
-                            'tr_node_index': tr_idx,
-                            'backend_node_id': tr_backend_node_id
-                        }
-                        areas_data.append(area_data)
-                        area_index += 1
+            if areas_data or time.monotonic() >= area_deadline:
+                break
+            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                return False, False
 
     except Exception as exc:
         if debug.enabled:
@@ -1379,13 +1383,14 @@ async def nodriver_ibon_event_area_auto_select(tab, config_dict, area_keyword_it
 
             debug.log(f"[NEW EVENT CDP CLICK] Click position: ({x:.1f}, {y:.1f})")
 
+            pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
             # Execute mouse click
             await tab.mouse_click(x, y)
 
             debug.log(f"[NEW EVENT CDP CLICK] Mouse click executed successfully")
 
-            # Wait for navigation
-            await tab.sleep(1.5)
+            # Stage 5: poll for URL change instead of fixed 1.5s dead wait
+            await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=1.5, interval=0.05)
 
             is_price_assign_by_bot = True
 
@@ -1961,11 +1966,12 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
                 x = (content_quad[0] + content_quad[2]) / 2
                 y = (content_quad[1] + content_quad[5]) / 2
 
+                pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
                 # Execute mouse click
                 await tab.mouse_click(x, y)
 
-                # Wait for navigation
-                await tab.sleep(random.uniform(0.5, 0.8))
+                # Stage 5: poll for URL change instead of fixed 0.5-0.8s dead wait
+                await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=0.8, interval=0.05)
 
                 is_price_assign_by_bot = True
 
@@ -2522,8 +2528,15 @@ async def nodriver_ibon_keyin_captcha_code(tab, answer="", auto_submit=False, co
                         is_form_submitted = True
                         debug.log("[CAPTCHA INPUT] Form submitted")
 
-                        # Wait for potential alert to appear and be handled
-                        await asyncio.sleep(random.uniform(0.2, 0.6))
+                        # Stage 7: poll for alert or URL change instead of fixed 0.2-0.6s wait
+                        pre_submit_url = str(tab.target.url or "") if tab and tab.target else ""
+                        alert_deadline = time.monotonic() + 0.6
+                        while not alert_handled and time.monotonic() < alert_deadline:
+                            curr_url = str(tab.target.url or "") if tab and tab.target else ""
+                            if pre_submit_url and curr_url and curr_url != pre_submit_url:
+                                break
+                            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                                break
 
                         if debug.enabled:
                             if alert_handled:
@@ -2646,8 +2659,8 @@ async def nodriver_ibon_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
                 await asyncio_sleep_with_pause_check(delay, config_dict)
 
         if is_ticket_number_assigned:
-            # Wait for iBon to process ticket number change
-            await asyncio.sleep(random.uniform(0.15, 0.25))
+            # Brief pause-aware yield for Angular select change handler
+            await asyncio_sleep_with_pause_check(0.05, config_dict)
 
     # Get captcha image and do OCR
     ocr_start_time = time.time()
@@ -2721,7 +2734,8 @@ async def nodriver_ibon_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
                     # Solution: Wait longer for iBon's refresh to fully stabilize
                     debug.log("[CAPTCHA OCR] Waiting for iBon auto-refresh to complete...")
 
-                    await asyncio.sleep(random.uniform(0.8, 1.2))  # Wait for iBon auto-refresh
+                    # Pause-aware settle for iBon's automatic captcha image reload
+                    await asyncio_sleep_with_pause_check(0.35, config_dict)
 
                     is_need_redo_ocr = True
                     is_form_submitted = False
@@ -2812,16 +2826,17 @@ async def nodriver_ibon_captcha(tab, config_dict, ocr):
                     debug.log("[IBON CAPTCHA] 3 consecutive failures reached")
 
                     # Try to dismiss any existing alert before continuing
+                    dismissed_extra_alert = False
                     try:
                         await tab.send(cdp.page.handle_java_script_dialog(accept=True))
+                        dismissed_extra_alert = True
                         debug.log("[IBON CAPTCHA] Dismissed existing alert")
-                    except:
+                    except Exception:
                         pass
 
-                    # IMPORTANT: iBon auto-refreshes captcha after alert dismiss
-                    # Manual refresh causes timing conflicts with auto-refresh
-                    # await nodriver_ibon_refresh_captcha(tab, config_dict)  # REMOVED
-                    await asyncio.sleep(random.uniform(0.8, 1.2))  # Wait for iBon's auto-refresh to complete
+                    # Only wait for auto-refresh if an extra alert was actually dismissed here
+                    if dismissed_extra_alert:
+                        await asyncio_sleep_with_pause_check(0.35, config_dict)
                     fail_count = 0  # Reset consecutive counter after the alert dismiss and wait
 
             # Check if URL changed
@@ -3432,7 +3447,7 @@ async def nodriver_ibon_card_vaildate(tab, config_dict):
         if clicked:
             _state["vaildate_submitted_url"] = current_url
             debug.log("[IBON VAILDATE] Submitted, waiting for navigation")
-            await asyncio.sleep(1.5)
+            await nodriver_wait_for_url_change(tab, current_url, config_dict, timeout=1.5, interval=0.05)
             return True
 
         debug.log("[IBON VAILDATE] Submit button not found")
@@ -3712,14 +3727,11 @@ async def nodriver_tour_ibon_options(tab, config_dict):
         except Exception as e:
             debug.log(f"[TOUR IBON] Quantity selection error: {e}")
 
-        # Step 2: Click the ENABLED "加入訂購" button (only enabled after quantity selected)
-        await asyncio.sleep(0.3)
-
+        # Step 2: Poll until "加入訂購" button is enabled, then click
         try:
-            result = await tab.evaluate('''
+            result = await nodriver_wait_for_js_condition(tab, '''
                 (function() {
                     var buttons = Array.from(document.querySelectorAll('button'));
-                    // Find enabled "加入訂購" button (disabled buttons have disabled attribute)
                     var addBtn = buttons.find(btn =>
                         btn.textContent.includes("加入訂購") && !btn.disabled
                     );
@@ -3727,39 +3739,30 @@ async def nodriver_tour_ibon_options(tab, config_dict):
                         addBtn.click();
                         return { success: true };
                     }
-                    // If no enabled button found, report all button states
-                    var allAddBtns = buttons.filter(btn => btn.textContent.includes("加入訂購"));
-                    return {
-                        success: false,
-                        reason: 'no enabled button',
-                        buttonCount: allAddBtns.length,
-                        allDisabled: allAddBtns.every(btn => btn.disabled)
-                    };
+                    return null;
                 })()
-            ''')
+            ''', config_dict, timeout=1.0, interval=0.05)
 
             if result and isinstance(result, dict) and result.get('success'):
                 debug.log("[TOUR IBON] Clicked: 加入訂購")
-            elif result and isinstance(result, dict) and not result.get('success'):
-                debug.log(f"[TOUR IBON] Add button not ready: {result.get('reason')}")
+            else:
+                debug.log("[TOUR IBON] Add button not ready within timeout")
         except Exception as e:
             debug.log(f"[TOUR IBON] Add to cart error: {e}")
 
-        # Step 3: Wait and click "確認付款方式" button
-        await asyncio.sleep(0.5)
-
+        # Step 3: Poll until "確認付款方式" button appears, then click
         try:
-            result = await tab.evaluate('''
+            result = await nodriver_wait_for_js_condition(tab, '''
                 (function() {
                     var buttons = Array.from(document.querySelectorAll('button'));
-                    var confirmBtn = buttons.find(btn => btn.textContent.includes("確認付款方式"));
+                    var confirmBtn = buttons.find(btn => btn.textContent.includes("確認付款方式") && !btn.disabled);
                     if (confirmBtn) {
                         confirmBtn.click();
                         return true;
                     }
                     return false;
                 })()
-            ''')
+            ''', config_dict, timeout=1.2, interval=0.05)
 
             if result:
                 is_all_completed = True
@@ -3851,13 +3854,10 @@ async def nodriver_tour_ibon_checkout(tab, config_dict):
         except Exception as e:
             debug.log(f"[TOUR IBON] Form fill error: {e}")
 
-        # Step 2: Check agreement checkbox (wait for form validation first)
-        await asyncio.sleep(0.5)
-
+        # Step 2: Check agreement checkbox (query-first poll instead of 0.5s dead wait)
         try:
-            result = await tab.evaluate('''
+            result = await nodriver_wait_for_js_condition(tab, '''
                 (function() {
-                    // Try by id first, then fallback to search
                     var agreeCheckbox = document.getElementById('agreeCheck');
                     if (!agreeCheckbox) {
                         var checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
@@ -3866,24 +3866,23 @@ async def nodriver_tour_ibon_checkout(tab, config_dict):
                             return parent && parent.textContent.includes("我已詳閱");
                         });
                     }
-                    if (agreeCheckbox && !agreeCheckbox.checked) {
+                    if (!agreeCheckbox) return null;
+                    if (!agreeCheckbox.checked) {
                         agreeCheckbox.click();
                         return { clicked: true, checked: agreeCheckbox.checked };
                     }
-                    return { clicked: false, checked: agreeCheckbox ? agreeCheckbox.checked : false };
+                    return { clicked: false, checked: true };
                 })()
-            ''')
+            ''', config_dict, timeout=1.0, interval=0.05)
 
             if result:
                 debug.log(f"[TOUR IBON] Agreement checkbox: {result}")
         except Exception as e:
             debug.log(f"[TOUR IBON] Checkbox error: {e}")
 
-        # Step 3: Click submit button (下一步) - wait for validation to complete
-        await asyncio.sleep(0.5)
-
+        # Step 3: Poll until submit button (下一步) is enabled, then click
         try:
-            result = await tab.evaluate('''
+            result = await nodriver_wait_for_js_condition(tab, '''
                 (function() {
                     var buttons = Array.from(document.querySelectorAll('button'));
                     var submitBtn = buttons.find(btn => btn.textContent.includes("下一步") && !btn.disabled);
@@ -3893,7 +3892,7 @@ async def nodriver_tour_ibon_checkout(tab, config_dict):
                     }
                     return false;
                 })()
-            ''')
+            ''', config_dict, timeout=1.2, interval=0.05)
 
             if result:
                 is_form_submitted = True
@@ -4572,7 +4571,8 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                     # Use auto_reload_page_interval setting
                     auto_reload_interval = util.get_reload_interval(config_dict)
                     if auto_reload_interval > 0:
-                        await asyncio.sleep(auto_reload_interval)
+                        if await asyncio_sleep_with_pause_check(auto_reload_interval, config_dict):
+                            return False
 
                     try:
                         await tab.reload()
@@ -4855,14 +4855,15 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                 if is_finish_checkbox_click:
                     is_name_based = False
                     try:
-                        html_body = await tab.get_content()
-                        #print("html_body:",len(html_body))
-                        if html_body:
-                            if len(html_body) > 1024:
-                                if '實名制' in html_body:
-                                    is_name_based = True
-                    except Exception as exc:
-                        #print(exc)
+                        # Lightweight JS probe instead of full-page tab.get_content()
+                        is_name_based = bool(await tab.evaluate('''
+                            (() => {
+                                const b = document.body;
+                                if (!b || b.innerHTML.length <= 1024) return false;
+                                return (b.innerText || b.innerHTML).includes('實名制');
+                            })()
+                        '''))
+                    except Exception:
                         pass
 
                     if not is_name_based:

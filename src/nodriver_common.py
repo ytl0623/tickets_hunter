@@ -11,6 +11,7 @@ Dependency: util.py, settings.py, chrome_downloader.py (no platform imports)
 import asyncio
 import json
 import os
+import time
 import traceback
 import urllib.parse
 
@@ -120,6 +121,14 @@ def create_universal_ocr(config_dict):
 
 CONST_TIXCRAFT_TM_MODEL_PATH = "assets/model/tixcraft_tm"
 CONST_DEFAULT_UNIVERSAL_PATH = "assets/model/universal"
+# Classic UTK sites (kham / ticket / udn) share the same 90x25 4-char
+# uppercase+digit captcha generator as UTK RWD: on 60 live kham samples, the
+# ddddocr builtin model reads 59/60 (98.3%) vs 49/60 (81.7%) for universal.
+CONST_UTK_BUILTIN_OCR_DOMAINS = (
+    "kham.com.tw",
+    "ticket.com.tw",
+    "tickets.udnfunlife.com",
+)
 # UTK RWD ticketing sites (中職 teams + basketball teams on the same system),
 # keyed by host. Defined here rather than in platforms/kham.py, which imports it,
 # because the OCR pick below needs the hosts and nodriver_common must not import
@@ -151,7 +160,7 @@ def create_ocr_for_platform(config_dict):
     1. use_universal=False -> None (ddddocr fallback in caller)
     2. User custom path (not the default) -> use user's path
     3. tixcraft / ticketmaster / indievox homepage -> try tixcraft_tm model
-    4. UTK RWD homepage (CPBL / basketball teams) -> ddddocr builtin model
+    4. UTK family homepage (kham / ticket / udn / UTK RWD) -> ddddocr builtin model
     5. Fallback -> universal model
     """
     ocr_cfg = config_dict.get("ocr_captcha", {})
@@ -177,7 +186,12 @@ def create_ocr_for_platform(config_dict):
             debug.log(f"[OCR] Auto-selected tixcraft_tm model for {homepage}")
             return ocr
 
-    if _url_hostname(homepage) in CONST_UTK_RWD_TENANTS:
+    host = _url_hostname(homepage)
+    is_utk_builtin = (
+        host in CONST_UTK_RWD_TENANTS
+        or any(host == d or host.endswith("." + d) for d in CONST_UTK_BUILTIN_OCR_DOMAINS)
+    )
+    if is_utk_builtin:
         try:
             ocr = ddddocr.DdddOcr(show_ad=False)
             debug = util.create_debug_logger(config_dict)
@@ -751,14 +765,52 @@ async def nodriver_resize_window(tab, config_dict):
 
 # ===== Cloudflare Handling =====
 
+# Note: "cloudflare" alone is too broad (matches CDN/analytics scripts).
+CONST_CF_HTML_INDICATORS = (
+    "cf-browser-verification",
+    "cf-challenge-running",
+    "cf-spinner-allow-5-secs",
+    "checking your browser",
+    "please wait while we verify",
+    "verify you are human",
+)
+
+# Stage 3: lightweight JS check for Turnstile widgets and CF full-page
+# interstitials. Avoids full-DOM serialization via tab.get_content() on every
+# URL change; get_content() remains as fallback when JS evaluation fails.
+CONST_CF_DOM_DETECT_JS = f'''
+(() => {{
+    if (
+        document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+        || document.querySelector('.cf-turnstile')
+    ) {{
+        return 'dom';
+    }}
+    if (document.querySelector(
+        '#cf-browser-verification, .cf-browser-verification,'
+        + ' #cf-challenge-running, .cf-challenge-running,'
+        + ' #cf-spinner-allow-5-secs, .cf-spinner-allow-5-secs'
+    )) {{
+        return 'keyword';
+    }}
+    const sample = (
+        (document.title || '') + ' '
+        + (document.body && document.body.innerText ? document.body.innerText.slice(0, 4000) : '')
+    ).toLowerCase();
+    const indicators = {json.dumps(list(CONST_CF_HTML_INDICATORS))};
+    return indicators.some((kw) => sample.indexOf(kw) >= 0) ? 'keyword' : '';
+}})()
+'''
+
+
 async def detect_cloudflare_challenge(tab, show_debug=False):
     """
     Detect Cloudflare challenge page (Turnstile widget or full-page interstitial).
 
     Three-layer detection:
     1. CDP Target: check for iframe target with challenges.cloudflare.com (most reliable)
-    2. JS DOM query: iframe or .cf-turnstile (fast but misses shadow DOM iframes)
-    3. HTML keywords: full-page CF interstitial indicators (fallback)
+    2. JS DOM + lightweight text probe: iframe, .cf-turnstile, and interstitial indicators
+    3. HTML keywords via tab.get_content(): fallback only when JS evaluation fails
 
     Returns:
         bool: True if Cloudflare challenge detected
@@ -776,36 +828,27 @@ async def detect_cloudflare_challenge(tab, show_debug=False):
         except Exception:
             pass
 
-        # Layer 2: JS DOM detection (fast, catches some cases)
+        # Layer 2: JS DOM + lightweight text detection (avoids full HTML transfer)
         try:
-            cf_dom = await tab.evaluate(
-                '!!(document.querySelector(\'iframe[src*="challenges.cloudflare.com"]\')'
-                ' || document.querySelector(\'.cf-turnstile\'))'
-            )
-            if cf_dom:
+            cf_hit = await tab.evaluate(CONST_CF_DOM_DETECT_JS)
+            if cf_hit == "dom":
                 debug.log("[CF DETECT] Cloudflare DOM element found")
                 return True
+            if cf_hit == "keyword":
+                debug.log("[CF DETECT] Cloudflare keywords found in page")
+                return True
+            if isinstance(cf_hit, str):
+                return False
         except Exception:
             pass
 
-        # Layer 3: HTML keyword detection (full-page interstitial fallback)
+        # Layer 3: HTML keyword detection (fallback when JS execution is suspended)
         html_content = await tab.get_content()
         if not html_content:
             return False
 
         html_lower = html_content.lower()
-
-        # Note: "cloudflare" alone is too broad (matches CDN/analytics scripts)
-        cloudflare_indicators = [
-            "cf-browser-verification",
-            "cf-challenge-running",
-            "cf-spinner-allow-5-secs",
-            "checking your browser",
-            "please wait while we verify",
-            "verify you are human",
-        ]
-
-        detected = any(indicator in html_lower for indicator in cloudflare_indicators)
+        detected = any(indicator in html_lower for indicator in CONST_CF_HTML_INDICATORS)
         if detected:
             debug.log("[CF DETECT] Cloudflare keywords found in HTML")
         return detected
@@ -1292,6 +1335,58 @@ async def with_pause_check(task_func, config_dict, *args, **kwargs):
     return await task
 
 
+async def nodriver_wait_for_url_change(tab, initial_url, config_dict=None, timeout=1.5, interval=0.05):
+    """Poll until the tab URL changes from initial_url or timeout/pause is reached.
+
+    Query-first: checks immediately before sleeping so fast navigations incur
+    zero dead wait. Supports both full page loads and SPA hash route changes.
+    Returns (changed: bool, current_url: str).
+    """
+    deadline = time.monotonic() + timeout
+    last_url = initial_url or ""
+    while True:
+        current_url = ""
+        try:
+            current_url = await nodriver_current_url_safe(tab)
+        except Exception:
+            current_url = ""
+        if not current_url:
+            try:
+                if tab and tab.target and tab.target.url:
+                    current_url = str(tab.target.url)
+            except Exception:
+                current_url = ""
+        if current_url:
+            last_url = current_url
+            if initial_url and current_url != initial_url:
+                return True, current_url
+        if time.monotonic() >= deadline:
+            return False, last_url
+        paused = await asyncio_sleep_with_pause_check(interval, config_dict)
+        if paused:
+            return False, last_url
+
+
+async def nodriver_wait_for_js_condition(tab, js_expr, config_dict=None, timeout=1.5, interval=0.05):
+    """Evaluate js_expr immediately and retry until truthy, paused, or timeout.
+
+    Returns the truthy JS result, or None on timeout/pause/error.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            res = await tab.evaluate(js_expr)
+            if res:
+                return res
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return None
+        paused = await asyncio_sleep_with_pause_check(interval, config_dict)
+        if paused:
+            return None
+
+
 # ===== Browser Initialization =====
 
 def get_nodriver_browser_args():
@@ -1577,70 +1672,71 @@ async def nodriver_get_captcha_image_from_dom_snapshot(tab, config_dict):
     """
     debug = util.create_debug_logger(config_dict)
 
-    # Wait for page to stabilize before capturing
-    import random
-    await asyncio.sleep(random.uniform(0.5, 0.8))
-
     img_base64 = None
 
     try:
-        # Get DOMSnapshot with Shadow DOM content
-        documents, strings = await tab.send(cdp.dom_snapshot.capture_snapshot(
-            computed_styles=[],
-            include_dom_rects=True,
-            include_paint_order=False
-        ))
-
-        # Find IMG element with captcha - get both URL and backend_node_id in one pass
+        # Stage 7: query-first DOMSnapshot poll (avoid unconditional 0.5-0.8s dead wait)
         target_img_url = None
         img_backend_node_id = None
+        snapshot_deadline = time.monotonic() + 0.8
 
-        for doc in documents:
-            node_names = [strings[i] for i in doc.nodes.node_name]
+        while True:
+            # Get DOMSnapshot with Shadow DOM content
+            documents, strings = await tab.send(cdp.dom_snapshot.capture_snapshot(
+                computed_styles=[],
+                include_dom_rects=True,
+                include_paint_order=False
+            ))
 
-            for idx, node_name in enumerate(node_names):
-                if node_name.lower() == 'img':
-                    if doc.nodes.attributes and idx < len(doc.nodes.attributes):
-                        attrs = doc.nodes.attributes[idx]
-                        attr_dict = {}
-                        for i in range(0, len(attrs), 2):
-                            if i + 1 < len(attrs):
-                                attr_name = strings[attrs[i]]
-                                attr_value = strings[attrs[i + 1]]
-                                attr_dict[attr_name] = attr_value
-
-                        src = attr_dict.get('src', '')
-                        if attr_dict.get('id') in CONST_CAPTCHA_IMG_SKIP_IDS:
-                            continue
-                        if any(marker in src for marker in CONST_CAPTCHA_IMG_SRC_MARKERS):
-                            target_img_url = src
-                            if hasattr(doc.nodes, 'backend_node_id') and idx < len(doc.nodes.backend_node_id):
-                                img_backend_node_id = doc.nodes.backend_node_id[idx]
-
-                            debug.log(f"[CAPTCHA] Found IMG: {target_img_url}")
-                            break
-
-            if img_backend_node_id:
-                break
-
-        if not img_backend_node_id:
-            # Try finding CANVAS element (new EventBuy format)
-            debug.log("[CAPTCHA] IMG not found, searching for CANVAS element...")
-
+            # Find IMG element with captcha - get both URL and backend_node_id in one pass
             for doc in documents:
                 node_names = [strings[i] for i in doc.nodes.node_name]
 
                 for idx, node_name in enumerate(node_names):
-                    if node_name.lower() == 'canvas':
-                        # Found CANVAS element, use it for captcha
-                        if hasattr(doc.nodes, 'backend_node_id') and idx < len(doc.nodes.backend_node_id):
-                            img_backend_node_id = doc.nodes.backend_node_id[idx]
+                    if node_name.lower() == 'img':
+                        if doc.nodes.attributes and idx < len(doc.nodes.attributes):
+                            attrs = doc.nodes.attributes[idx]
+                            attr_dict = {}
+                            for i in range(0, len(attrs), 2):
+                                if i + 1 < len(attrs):
+                                    attr_name = strings[attrs[i]]
+                                    attr_value = strings[attrs[i + 1]]
+                                    attr_dict[attr_name] = attr_value
 
-                            debug.log(f"[CAPTCHA] Found CANVAS element")
-                            break
+                            src = attr_dict.get('src', '')
+                            if attr_dict.get('id') in CONST_CAPTCHA_IMG_SKIP_IDS:
+                                continue
+                            if any(marker in src for marker in CONST_CAPTCHA_IMG_SRC_MARKERS):
+                                target_img_url = src
+                                if hasattr(doc.nodes, 'backend_node_id') and idx < len(doc.nodes.backend_node_id):
+                                    img_backend_node_id = doc.nodes.backend_node_id[idx]
+
+                                debug.log(f"[CAPTCHA] Found IMG: {target_img_url}")
+                                break
 
                 if img_backend_node_id:
                     break
+
+            if not img_backend_node_id:
+                # Try finding CANVAS element (new EventBuy format)
+                for doc in documents:
+                    node_names = [strings[i] for i in doc.nodes.node_name]
+
+                    for idx, node_name in enumerate(node_names):
+                        if node_name.lower() == 'canvas':
+                            if hasattr(doc.nodes, 'backend_node_id') and idx < len(doc.nodes.backend_node_id):
+                                img_backend_node_id = doc.nodes.backend_node_id[idx]
+                                debug.log("[CAPTCHA] Found CANVAS element")
+                                break
+
+                    if img_backend_node_id:
+                        break
+
+            if img_backend_node_id or time.monotonic() >= snapshot_deadline:
+                break
+            paused = await asyncio_sleep_with_pause_check(0.05, config_dict)
+            if paused:
+                return None
 
         if not img_backend_node_id:
             debug.log("[CAPTCHA] Neither IMG nor CANVAS found")
@@ -1659,7 +1755,7 @@ async def nodriver_get_captcha_image_from_dom_snapshot(tab, config_dict):
                 # Initialize DOM document first (required after page reload)
                 try:
                     await tab.send(cdp.dom.get_document())
-                except:
+                except Exception:
                     pass  # Document may already be initialized
 
                 # Convert backend_node_id to node_id using DOM.pushNodesByBackendIdsToFrontend
@@ -1668,26 +1764,68 @@ async def nodriver_get_captcha_image_from_dom_snapshot(tab, config_dict):
                     if result and len(result) > 0:
                         img_node_id = result[0]
 
-                        # Scroll element into view first to ensure it's rendered
+                        # Fetch viewport metrics and DPR in one round-trip
+                        vp_info = None
                         try:
-                            await tab.send(cdp.dom.scroll_into_view_if_needed(node_id=img_node_id))
-                            await asyncio.sleep(0.1)
-                        except:
-                            pass  # Element may already be visible
+                            vp_info = await tab.evaluate('[window.innerWidth, window.innerHeight, window.devicePixelRatio]')
+                        except Exception:
+                            pass
+                        vw = vp_info[0] if isinstance(vp_info, list) and len(vp_info) >= 3 else 0
+                        vh = vp_info[1] if isinstance(vp_info, list) and len(vp_info) >= 3 else 0
+                        device_pixel_ratio = vp_info[2] if isinstance(vp_info, list) and len(vp_info) >= 3 else None
 
-                        # Get box model for the IMG element
-                        box_model = await tab.send(cdp.dom.get_box_model(node_id=img_node_id))
+                        def _box_rect(bm):
+                            if not bm or not hasattr(bm, 'content'):
+                                return None
+                            q = bm.content
+                            rx = min(q[0], q[2], q[4], q[6])
+                            ry = min(q[1], q[3], q[5], q[7])
+                            rw = max(q[0], q[2], q[4], q[6]) - rx
+                            rh = max(q[1], q[3], q[5], q[7]) - ry
+                            return rx, ry, rw, rh
 
-                        if box_model and hasattr(box_model, 'content'):
-                            # content quad: [x1,y1, x2,y2, x3,y3, x4,y4]
-                            quad = box_model.content
-                            x = min(quad[0], quad[2], quad[4], quad[6])
-                            y = min(quad[1], quad[3], quad[5], quad[7])
-                            width = max(quad[0], quad[2], quad[4], quad[6]) - x
-                            height = max(quad[1], quad[3], quad[5], quad[7]) - y
+                        # Query box model first; only scroll + settle when outside viewport or zero-sized
+                        box_model = None
+                        rect = None
+                        try:
+                            box_model = await tab.send(cdp.dom.get_box_model(node_id=img_node_id))
+                            rect = _box_rect(box_model)
+                        except Exception:
+                            pass
 
-                            # Get device pixel ratio
-                            device_pixel_ratio = await tab.evaluate('window.devicePixelRatio')
+                        needs_scroll = (
+                            rect is None
+                            or rect[2] <= 0
+                            or rect[3] <= 0
+                            or (vw > 0 and vh > 0 and (rect[0] < 0 or rect[1] < 0 or rect[0] + rect[2] > vw or rect[1] + rect[3] > vh))
+                        )
+                        if needs_scroll:
+                            try:
+                                await tab.send(cdp.dom.scroll_into_view_if_needed(node_id=img_node_id))
+                                await asyncio_sleep_with_pause_check(0.05, config_dict)
+                            except Exception:
+                                pass
+                            # Poll briefly if image dimensions are still zero while decoding
+                            box_deadline = time.monotonic() + 0.5
+                            while True:
+                                try:
+                                    box_model = await tab.send(cdp.dom.get_box_model(node_id=img_node_id))
+                                    rect = _box_rect(box_model)
+                                except Exception:
+                                    rect = None
+                                if rect and rect[2] > 0 and rect[3] > 0:
+                                    break
+                                if time.monotonic() >= box_deadline:
+                                    break
+                                if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                                    return None
+
+                        if rect and rect[2] > 0 and rect[3] > 0:
+                            x, y, width, height = rect
+
+                            # Fallback DPR fetch if combined viewport probe failed
+                            if not device_pixel_ratio:
+                                device_pixel_ratio = await tab.evaluate('window.devicePixelRatio')
 
                             # WORKAROUND: Full page screenshot + PIL crop
                             # Region screenshot doesn't work with closed Shadow DOM

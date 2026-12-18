@@ -13,6 +13,7 @@ from zendriver import cdp
 
 import util
 from nodriver_common import (
+    asyncio_sleep_with_pause_check,
     check_and_handle_pause,
     evaluate_with_pause_check,
     get_card_prefix,
@@ -500,11 +501,14 @@ async def nodriver_ticketplus_date_auto_select(tab, config_dict):
         # Use a descendant combinator (still matches the old direct-child layout too).
         # The session list renders ~1-2s after load; judging it empty earlier
         # reloads the page before it ever renders (blank-page reload loop).
-        for _ in range(15):
+        # Poll every 0.05s (pause-aware) up to 3.0s instead of coarse 0.2s tab.sleep
+        date_deadline = time.monotonic() + 3.0
+        while True:
             area_list = await tab.query_selector_all('div#buyTicket div.sesstion-item')
-            if area_list:
+            if area_list or time.monotonic() >= date_deadline:
                 break
-            await tab.sleep(0.2)
+            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                return False
         if not area_list:
             debug.log("date list still empty after 3s wait")
     except Exception as exc:
@@ -908,13 +912,13 @@ async def nodriver_ticketplus_unified_select(tab, config_dict, area_keyword):
                 if vue_check.get('hasElements', False):
                     vue_elements_found = True
                     debug.log(f"[VUE WAIT] Vue elements found after {elapsed:.1f}s")
-                    await asyncio.sleep(0.1)
                     break
 
             except Exception as e:
                 debug.log(f"[VUE WAIT] Check error: {e}")
 
-            await asyncio.sleep(vue_check_interval)
+            if await asyncio_sleep_with_pause_check(vue_check_interval, config_dict):
+                return False
 
         if not vue_elements_found:
             debug.log(f"[VUE WAIT] Timeout after {max_vue_wait:.1f}s, Vue elements not found")
@@ -1100,11 +1104,13 @@ async def nodriver_ticketplus_unified_select(tab, config_dict, area_keyword):
             is_selected = result.get('success', False) and result.get('clicked', False)
 
             if result.get('needRetry', False):
-                debug.log(f"[RETRY] Panel expanded but plus button not found, retrying...")
+                debug.log("[RETRY] Panel expanded but plus button not found, retrying...")
 
-                await asyncio.sleep(0.3)
-
-                for retry in range(5):
+                # Stage 6: query-first 0.05s pause-aware poll instead of 0.3s + 0.2s coarse waits
+                retry_deadline = time.monotonic() + 1.5
+                attempt_num = 0
+                while True:
+                    attempt_num += 1
                     retry_result = await tab.evaluate(f'''
                         (function() {{
                             // Sold-out zones swap the plus button for sold-out text (#430)
@@ -1150,14 +1156,17 @@ async def nodriver_ticketplus_unified_select(tab, config_dict, area_keyword):
                     retry_parsed = util.parse_nodriver_result(retry_result)
                     if isinstance(retry_parsed, dict):
                         if retry_parsed.get('clicked', False):
-                            debug.log(f"[RETRY] Success on attempt {retry + 1}")
+                            debug.log(f"[RETRY] Success on attempt {attempt_num}")
                             is_selected = True
                             break
                         if retry_parsed.get('soldOut', False):
                             debug.log("[RETRY] Expanded panel is sold out, stop retrying")
                             break
 
-                    await asyncio.sleep(0.2)
+                    if time.monotonic() >= retry_deadline:
+                        break
+                    if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                        break
 
             if debug.enabled:
                 if is_selected:
@@ -1706,7 +1715,7 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
 
     debug.log("=== TicketPlus Auto Layout Detection Started ===")
 
-    if await sleep_with_pause_check(tab, 0.05, config_dict):
+    if await check_and_handle_pause(config_dict):
         debug.log("Paused during page wait")
         return
 
@@ -1775,7 +1784,8 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
 
         is_answer_sent, _state["fail_list"], is_question_popup = await nodriver_ticketplus_order_exclusive_code(tab, config_dict, _state["fail_list"])
 
-        if await sleep_with_pause_check(tab, 0.3, config_dict):
+        # Brief yield for Vue reactivity before terms + submit (replaces 0.3s dead wait)
+        if await asyncio_sleep_with_pause_check(0.05, config_dict):
             debug.log("Paused before form submission")
             return
         await nodriver_ticketplus_ticket_agree(tab, config_dict)
@@ -1818,7 +1828,8 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
         if auto_reload_interval >= 0:
             if auto_reload_interval > 0:
                 debug.log(f"[AUTO RELOAD] Waiting {auto_reload_interval} seconds before reload...")
-                await asyncio.sleep(auto_reload_interval)
+                if await asyncio_sleep_with_pause_check(auto_reload_interval, config_dict):
+                    return
             debug.log("[AUTO RELOAD] Refreshing ticket count...")
             try:
                 clicked = await _ticketplus_click_refresh_button(tab, debug)
@@ -1842,8 +1853,7 @@ async def nodriver_ticketplus_wait_for_vue_ready(tab, max_wait_ms=800):
         bool: True if Vue.js is ready, False if timed out
     """
     try:
-        await asyncio.sleep(0.15)
-
+        # JS Promise below already polls every 30ms; no 0.15s upfront dead wait needed
         result = await tab.evaluate(f'''
             (function() {{
                 return new Promise((resolve) => {{

@@ -9,9 +9,12 @@ import time
 
 import util
 from nodriver_common import (
+    asyncio_sleep_with_pause_check,
     check_and_handle_pause,
     handle_cloudflare_challenge,
     nodriver_current_url,
+    nodriver_wait_for_js_condition,
+    nodriver_wait_for_url_change,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
@@ -265,12 +268,11 @@ async def nodriver_cityline_check_login_modal(tab, config_dict):
     debug = util.create_debug_logger(config_dict)
     is_modal_handled = False
 
+    if _state.get("modal_handled", False):
+        return False
 
     try:
-        # Wait for modal to appear (if it will)
-        await asyncio.sleep(random.uniform(1.0, 1.5))
-
-        # Check if login modal exists and is visible
+        # Stage 2: query-first check (main loop re-checks every 50ms; no 1.0-1.5s dead wait)
         modal_visible = await tab.evaluate('''
             (function() {
                 const modal = document.querySelector('div.modal-content');
@@ -287,8 +289,7 @@ async def nodriver_cityline_check_login_modal(tab, config_dict):
         if modal_visible and not _state.get("modal_handled", False):
             debug.log("[CITYLINE LOGIN MODAL] Login modal detected, checking button state...")
 
-            # Fast path: check if button is already enabled (Turnstile may be pre-solved)
-            button_enabled = await tab.evaluate('''
+            btn_enabled_js = '''
                 (function() {
                     const loginBtn = document.querySelector('button.btn-login');
                     if (loginBtn) {
@@ -296,27 +297,21 @@ async def nodriver_cityline_check_login_modal(tab, config_dict):
                     }
                     return false;
                 })()
-            ''')
+            '''
+
+            # Fast path: check if button is already enabled (Turnstile may be pre-solved)
+            button_enabled = await tab.evaluate(btn_enabled_js)
 
             if button_enabled:
                 debug.log("[CITYLINE LOGIN MODAL] Button already enabled, skipping Turnstile solve")
             else:
-                # Wait up to 5s for Turnstile to auto-solve before trying CDP
+                # Wait up to 5s for Turnstile to auto-solve (0.1s pause-aware poll)
                 debug.log("[CITYLINE LOGIN MODAL] Waiting for Turnstile to auto-solve...")
-                for i in range(5):
-                    await asyncio.sleep(1)
-                    button_enabled = await tab.evaluate('''
-                        (function() {
-                            const loginBtn = document.querySelector('button.btn-login');
-                            if (loginBtn) {
-                                return parseFloat(window.getComputedStyle(loginBtn).opacity) === 1;
-                            }
-                            return false;
-                        })()
-                    ''')
-                    if button_enabled:
-                        debug.log(f"[CITYLINE LOGIN MODAL] Button enabled after {i+1}s (auto-solve)")
-                        break
+                button_enabled = bool(await nodriver_wait_for_js_condition(
+                    tab, btn_enabled_js, config_dict, timeout=5.0, interval=0.1
+                ))
+                if button_enabled:
+                    debug.log("[CITYLINE LOGIN MODAL] Button enabled (auto-solve)")
 
                 if not button_enabled:
                     # Last resort: CDP-based Turnstile solving (slower, may fail)
@@ -326,25 +321,17 @@ async def nodriver_cityline_check_login_modal(tab, config_dict):
                     except Exception as cf_exc:
                         debug.log(f"[CITYLINE LOGIN MODAL] Turnstile CDP solve failed: {cf_exc}")
 
-                    # Final wait after CDP attempt
-                    for i in range(5):
-                        button_enabled = await tab.evaluate('''
-                            (function() {
-                                const loginBtn = document.querySelector('button.btn-login');
-                                if (loginBtn) {
-                                    return parseFloat(window.getComputedStyle(loginBtn).opacity) === 1;
-                                }
-                                return false;
-                            })()
-                        ''')
-                        if button_enabled:
-                            debug.log(f"[CITYLINE LOGIN MODAL] Button enabled after CDP+{i}s")
-                            break
-                        await asyncio.sleep(1)
+                    # Final wait after CDP attempt (0.1s pause-aware poll)
+                    button_enabled = bool(await nodriver_wait_for_js_condition(
+                        tab, btn_enabled_js, config_dict, timeout=5.0, interval=0.1
+                    ))
+                    if button_enabled:
+                        debug.log("[CITYLINE LOGIN MODAL] Button enabled after CDP solve")
 
             if button_enabled:
                 # Use JS click to avoid CDP position computation failure (element may be in overflow container)
                 try:
+                    pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
                     click_result = await tab.evaluate('''
                         (function() {
                             const btn = document.querySelector('button.btn-login');
@@ -357,17 +344,30 @@ async def nodriver_cityline_check_login_modal(tab, config_dict):
                         is_modal_handled = True
                         _state["modal_handled"] = True  # Mark as handled to prevent duplicate clicks
 
-                        # Wait for modal to fully close and process
-                        await asyncio.sleep(random.uniform(2.0, 3.0))
+                        # Poll until modal closes or URL changes (instead of fixed 2.0-3.0s sleep)
+                        close_deadline = time.monotonic() + 3.0
+                        while time.monotonic() < close_deadline:
+                            curr_url = str(tab.target.url or "") if tab and tab.target else ""
+                            if pre_click_url and curr_url and curr_url != pre_click_url:
+                                break
+                            still_open = await tab.evaluate('''
+                                (function() {
+                                    const modal = document.querySelector('div.modal-content');
+                                    if (!modal) return false;
+                                    const style = window.getComputedStyle(modal);
+                                    return style.display !== 'none' && style.opacity !== '0';
+                                })()
+                            ''')
+                            if not still_open:
+                                break
+                            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                                break
                     else:
                         debug.log("[CITYLINE LOGIN MODAL] Login button not found")
                 except Exception as e:
                     debug.log(f"[CITYLINE LOGIN MODAL] Failed to click login button: {e}")
             else:
                 debug.log("[CITYLINE LOGIN MODAL] Button not enabled after timeout")
-        elif _state["modal_handled"]:
-            # Modal already handled, skip silently
-            pass
         else:
             debug.log("[CITYLINE LOGIN MODAL] No login modal detected")
 
@@ -390,10 +390,7 @@ async def nodriver_cityline_continue_button_press(tab, config_dict):
     is_button_clicked = False
 
     try:
-        # Wait a moment for page to stabilize
-        await asyncio.sleep(random.uniform(0.5, 1.0))
-
-        # Check if continue button exists
+        # Stage 4: query-first check (main loop retries every 50ms if not yet rendered)
         button_exists = await tab.evaluate('''
             (function() {
                 const btn = document.querySelector('button.btn-outline-primary.purchase-btn');
@@ -403,6 +400,7 @@ async def nodriver_cityline_continue_button_press(tab, config_dict):
 
         if button_exists:
             debug.log("[CITYLINE CONTINUE] Continue button found, attempting to click...")
+            pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
 
             # Click the continue button
             click_result = await tab.evaluate('''
@@ -420,8 +418,8 @@ async def nodriver_cityline_continue_button_press(tab, config_dict):
                 debug.log("[CITYLINE CONTINUE] Continue button clicked successfully")
                 is_button_clicked = True
 
-                # Wait for navigation to performance page
-                await asyncio.sleep(random.uniform(2.0, 3.0))
+                # Poll for navigation to performance page instead of fixed 2.0-3.0s dead wait
+                await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=3.0, interval=0.05)
             else:
                 debug.log("[CITYLINE CONTINUE] Failed to click continue button via JS")
         else:
@@ -723,8 +721,9 @@ async def nodriver_cityline_performance(tab, config_dict):
             is_ticket_number_assigned = await nodriver_cityline_ticket_number_auto_select(tab, config_dict)
 
             if is_ticket_number_assigned:
-                # Step 4: Press next button
-                await asyncio.sleep(random.uniform(0.3, 0.7))
+                # Step 4: Press next button (brief pause-aware yield instead of 0.3-0.7s dead wait)
+                if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                    return False
                 is_button_clicked = await nodriver_cityline_next_button_press(tab)
 
     # Return True only if next button was successfully clicked
@@ -854,9 +853,9 @@ async def nodriver_cityline_press_buy_button(tab, config_dict):
 
     debug.log("[CITYLINE] Waiting for buy ticket button to appear...")
 
-    # Polling parameters
+    # Polling parameters (0.05s pause-aware poll instead of coarse 0.5s)
     max_wait = 10  # Maximum 10 seconds wait
-    check_interval = 0.5  # Check every 0.5 seconds
+    check_interval = 0.05
     max_attempts = int(max_wait / check_interval)
     button_found = False
 
@@ -872,18 +871,19 @@ async def nodriver_cityline_press_buy_button(tab, config_dict):
 
             if button_exists:
                 button_found = True
-                debug.log(f"[CITYLINE] Buy ticket button found after {attempt * check_interval:.1f}s")
+                debug.log(f"[CITYLINE] Buy ticket button found after {attempt * check_interval:.2f}s")
                 break
 
-            # Progress indicator
-            if attempt > 0 and attempt % 4 == 0:
+            # Progress indicator every 2s
+            if attempt > 0 and attempt % 40 == 0:
                 debug.log(f"[CITYLINE] Still waiting for button... ({attempt * check_interval:.1f}s elapsed)")
 
         except Exception as exc:
             debug.log(f"[CITYLINE] Error checking button: {exc}")
 
         if attempt < max_attempts - 1:
-            await asyncio.sleep(check_interval)
+            if await asyncio_sleep_with_pause_check(check_interval, config_dict):
+                return False
 
     if not button_found:
         print("[CITYLINE] Warning: Buy ticket button not found after timeout")
@@ -910,7 +910,6 @@ async def nodriver_cityline_press_buy_button(tab, config_dict):
 
         if click_result:
             debug.log("[CITYLINE] Buy ticket button clicked successfully")
-            await asyncio.sleep(random.uniform(1.0, 2.0))
             return True
         else:
             debug.log("[CITYLINE] Failed to click buy ticket button")
@@ -989,19 +988,6 @@ async def nodriver_cityline_main(tab, url, config_dict):
             "last_homepage_redirect_time": 0,
         })
 
-    if 'msg.cityline.com' in url or 'event.cityline.com' in url:
-        is_dom_ready = False
-        try:
-            html_body = await tab.get_content()
-            if html_body:
-                if len(html_body) > 10240:
-                    is_dom_ready = True
-        except Exception as exc:
-            pass
-        if is_dom_ready:
-            #await nodriver_cityline_auto_retry_access(tab, url, config_dict)
-            pass
-
     # Cookie acceptance (FR-010)
     if '.cityline.com/Events.html' in url:
         await nodriver_cityline_cookie_accept(tab)
@@ -1032,9 +1018,7 @@ async def nodriver_cityline_main(tab, url, config_dict):
                 try:
                     _state["last_homepage_redirect_time"] = current_time
                     await tab.get(target_url)
-                    await asyncio.sleep(random.uniform(1.5, 2.5))
-                    # Update URL after redirect
-                    url = await tab.evaluate('window.location.href')
+                    _, url = await nodriver_wait_for_url_change(tab, url, config_dict, timeout=2.5, interval=0.05)
                 except Exception as exc:
                     debug.log(f"[CITYLINE ERROR] Redirect failed: {exc}")
 
@@ -1067,13 +1051,8 @@ async def nodriver_cityline_main(tab, url, config_dict):
             button_clicked = await nodriver_cityline_press_buy_button(tab, config_dict)
             if button_clicked:
                 _state["buy_button_pressed"] = True
-                # Wait for navigation to eventDetail page
-                await asyncio.sleep(random.uniform(1.0, 2.0))
-                # Update URL after button click
-                try:
-                    url = await tab.evaluate('window.location.href')
-                except:
-                    pass
+                # Poll for navigation to eventDetail page instead of double 1.0-2.0s dead wait
+                _, url = await nodriver_wait_for_url_change(tab, url, config_dict, timeout=3.0, interval=0.05)
     else:
         # Reset flag when leaving shows.cityline.com domain
         _state["buy_button_pressed"] = False

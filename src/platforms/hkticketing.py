@@ -17,7 +17,10 @@ from zendriver.core.keys import SpecialKeys
 
 import util
 from nodriver_common import (
+    asyncio_sleep_with_pause_check,
     nodriver_check_modal_dialog_popup,
+    nodriver_wait_for_js_condition,
+    nodriver_wait_for_url_change,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
@@ -397,23 +400,13 @@ async def nodriver_hkticketing_date_buy_button_press(tab, config_dict=None):
         except Exception as exc:
             debug.log(f"[HKTICKETING DATE] Buy button click error: {exc}")
 
-    # Wait for URL change after clicking (prevent re-clicking)
+    # Stage 4: poll for URL change (0.05s pause-aware instead of 0.5s sleep-first)
     if is_button_clicked and current_url:
         debug.log("[HKTICKETING DATE] Waiting for URL change...")
-        max_wait = 10  # Max 10 seconds
-        wait_interval = 0.5
-        waited = 0
-        while waited < max_wait:
-            await asyncio.sleep(wait_interval)
-            waited += wait_interval
-            try:
-                new_url = await tab.evaluate('window.location.href')
-                if new_url != current_url:
-                    debug.log(f"[HKTICKETING DATE] URL changed to: {new_url}")
-                    break
-            except:
-                break
-        if waited >= max_wait:
+        changed, new_url = await nodriver_wait_for_url_change(tab, current_url, config_dict, timeout=10.0, interval=0.05)
+        if changed:
+            debug.log(f"[HKTICKETING DATE] URL changed to: {new_url}")
+        else:
             debug.log("[HKTICKETING DATE] URL change timeout")
 
     return is_button_clicked
@@ -702,18 +695,15 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
 
     debug.log("[HKTICKETING AREA] area_keyword:", area_keyword_item)
 
-    # Wait for Angular to finish rendering
-    await asyncio.sleep(random.uniform(0.3, 0.6))
-
-    # Get all area options using JavaScript for Angular compatibility
+    # Stage 5: query-first poll for Angular area list instead of 0.3-0.6s dead wait
     area_list = []
     try:
-        area_count = await tab.evaluate('''
+        area_count = await nodriver_wait_for_js_condition(tab, '''
             (function() {
                 const items = document.querySelectorAll('ul.seatarea > li');
                 return items.length;
             })();
-        ''')
+        ''', config_dict, timeout=0.8, interval=0.05) or 0
         if area_count and area_count > 0:
             # Get elements one by one - select the <a> tag inside <li> for ng-click to work
             for i in range(area_count):
@@ -909,8 +899,6 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
                 except:
                     pass
 
-            # Random delay before clicking (wait for Angular to stabilize)
-            await asyncio.sleep(random.uniform(0.3, 0.8))
             await target_area.click()
             is_price_assign_by_bot = True
             debug.log("[HKTICKETING AREA] Area selected successfully")
@@ -1047,23 +1035,13 @@ async def nodriver_hkticketing_next_button_press(tab, config_dict=None):
         except Exception as exc:
             debug.log(f"[HKTICKETING NEXT] Retry error: {exc}")
 
-    # Wait for URL change after clicking (prevent re-clicking)
+    # Stage 10: poll for URL change (0.05s pause-aware instead of 0.5s sleep-first)
     if is_button_clicked and current_url:
         debug.log("[HKTICKETING NEXT] Waiting for URL change...")
-        max_wait = 10  # Max 10 seconds
-        wait_interval = 0.5
-        waited = 0
-        while waited < max_wait:
-            await asyncio.sleep(wait_interval)
-            waited += wait_interval
-            try:
-                new_url = await tab.evaluate('window.location.href')
-                if new_url != current_url:
-                    debug.log(f"[HKTICKETING NEXT] URL changed to: {new_url}")
-                    break
-            except:
-                break
-        if waited >= max_wait:
+        changed, new_url = await nodriver_wait_for_url_change(tab, current_url, config_dict, timeout=10.0, interval=0.05)
+        if changed:
+            debug.log(f"[HKTICKETING NEXT] URL changed to: {new_url}")
+        else:
             debug.log("[HKTICKETING NEXT] URL change timeout")
 
     return is_button_clicked
@@ -1093,23 +1071,13 @@ async def nodriver_hkticketing_go_to_payment(tab, config_dict=None):
     except Exception as exc:
         debug.log(f"[HKTICKETING PAYMENT] Click error: {exc}")
 
-    # Wait for URL change after clicking (prevent re-clicking)
+    # Stage 11: poll for URL change (0.05s pause-aware instead of 0.5s sleep-first)
     if is_button_clicked and current_url:
         debug.log("[HKTICKETING PAYMENT] Waiting for URL change...")
-        max_wait = 15  # Max 15 seconds for payment page
-        wait_interval = 0.5
-        waited = 0
-        while waited < max_wait:
-            await asyncio.sleep(wait_interval)
-            waited += wait_interval
-            try:
-                new_url = await tab.evaluate('window.location.href')
-                if new_url != current_url:
-                    debug.log(f"[HKTICKETING PAYMENT] URL changed to: {new_url}")
-                    break
-            except:
-                break
-        if waited >= max_wait:
+        changed, new_url = await nodriver_wait_for_url_change(tab, current_url, config_dict, timeout=15.0, interval=0.05)
+        if changed:
+            debug.log(f"[HKTICKETING PAYMENT] URL changed to: {new_url}")
+        else:
             debug.log("[HKTICKETING PAYMENT] URL change timeout")
 
     return is_button_clicked
@@ -1529,20 +1497,33 @@ async def nodriver_hkticketing_type02_event_page(tab, config_dict):
 
     debug.log("[HKTICKETING TYPE02] Processing event page...")
 
-    # Step 1: Wait for page to load and dismiss any modal dialogs
-    await asyncio.sleep(1.0)
+    # Step 1: Query-first wait for SPA controls/modal instead of chained 1.0+0.5+0.3+0.5s sleeps
+    await nodriver_wait_for_js_condition(tab, '''
+        (function() {
+            return !!(
+                document.querySelector('button.bui-btn-primary, button.mz-button, [class*="buyBtn"], [class*="modal"], .bui-modal')
+            );
+        })()
+    ''', config_dict, timeout=1.5, interval=0.05)
+
     modal_dismissed = await nodriver_hkticketing_type02_dismiss_modal(tab, config_dict)
     if modal_dismissed:
         debug.log("[HKTICKETING TYPE02] Modal dialog dismissed")
-        await asyncio.sleep(0.5)
+        if await asyncio_sleep_with_pause_check(0.05, config_dict):
+            return False
 
-    # Step 2: Click buy button
-    await asyncio.sleep(0.3)
+    # Step 2: Click buy button and poll for URL/hash transition
+    pre_click_url = ""
+    try:
+        pre_click_url = await tab.evaluate('window.location.href') or ""
+    except Exception:
+        pre_click_url = str(tab.target.url or "") if tab and tab.target else ""
+
     is_clicked = await nodriver_hkticketing_type02_event_page_buy_button(tab, config_dict)
 
     if is_clicked:
         debug.log("[HKTICKETING TYPE02] Navigating to ticket selection page...")
-        await asyncio.sleep(0.5)
+        await nodriver_wait_for_url_change(tab, pre_click_url, config_dict, timeout=1.5, interval=0.05)
 
     return is_clicked
 
@@ -1747,14 +1728,12 @@ async def nodriver_hkticketing_type02_area_auto_select(tab, config_dict, area_ke
 
     debug.log("[HKTICKETING TYPE02 AREA] area_keyword:", area_keyword_item)
 
-    # Wait for render
-    await asyncio.sleep(random.uniform(0.2, 0.4))
-
+    # Stage 5: query-first poll for area list instead of unconditional 0.2-0.4s wait
     try:
-        # Get all area info via JavaScript
-        area_info = await tab.evaluate('''
+        area_info = await nodriver_wait_for_js_condition(tab, '''
             (function() {
                 var items = document.querySelectorAll('div.levelItem___rPZ55');
+                if (!items.length) return null;
                 var results = [];
                 for (var i = 0; i < items.length; i++) {
                     var item = items[i];
@@ -1775,7 +1754,7 @@ async def nodriver_hkticketing_type02_area_auto_select(tab, config_dict, area_ke
                 }
                 return JSON.stringify(results);
             })();
-        ''')
+        ''', config_dict, timeout=0.8, interval=0.05)
 
         if area_info and isinstance(area_info, str) and len(area_info) > 2:
             import json
@@ -1863,7 +1842,6 @@ async def nodriver_hkticketing_type02_area_auto_select(tab, config_dict, area_ke
             target = util.get_target_item_from_matched_list(matched_blocks, auto_select_mode)
             if target:
                 try:
-                    await asyncio.sleep(random.uniform(0.2, 0.5))
                     await target.click()
                     is_area_assigned = True
                     debug.log("[HKTICKETING TYPE02 AREA] Area clicked successfully")
@@ -2056,15 +2034,17 @@ async def nodriver_hkticketing_type02_performance(tab, config_dict):
     if not is_area_assigned:
         return False
 
-    # Step 3: Ticket number selection (after area is selected, quantity selector appears)
-    await asyncio.sleep(0.3)
+    # Step 3: Ticket number selection (brief yield for React state update after area click)
+    if await asyncio_sleep_with_pause_check(0.05, config_dict):
+        return False
     is_ticket_number_set = await nodriver_hkticketing_type02_ticket_number_select(tab, config_dict)
     debug.log(f"[HKTICKETING TYPE02] Ticket number set: {is_ticket_number_set}")
     if not is_ticket_number_set:
         return False
 
     # Step 4: Click next button
-    await asyncio.sleep(0.3)
+    if await asyncio_sleep_with_pause_check(0.05, config_dict):
+        return False
     await nodriver_hkticketing_type02_next_button_press(tab, config_dict)
 
     return True
@@ -2082,8 +2062,14 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
 
     debug.log("[HKTICKETING TYPE02] Processing confirm order page...")
 
-    # Wait for page to fully load (SPA needs more time)
-    await asyncio.sleep(2.5)
+    # Stage 10: query-first poll for confirmOrder SPA content instead of 2.5s dead wait
+    await nodriver_wait_for_js_condition(tab, '''
+        (function() {
+            return !!(
+                document.querySelector('.method-item, [class*="method"], [class*="agreements"], [class*="confirmBtn"]')
+            );
+        })()
+    ''', config_dict, timeout=3.0, interval=0.05)
 
     # Step 1: Select delivery method (QRcode)
     # The delivery method might already be selected, but we click it to ensure
@@ -2118,8 +2104,6 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
             debug.log(f"[HKTICKETING TYPE02] Delivery method: {result.get('text')} ({result.get('action')})")
     except Exception as exc:
         debug.log(f"[HKTICKETING TYPE02] Delivery method error: {exc}")
-
-    await asyncio.sleep(0.3)
 
     # Step 2: Click agree checkbox
     # Pattern 1: Look for agreements container with checkbox
@@ -2214,22 +2198,23 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
         return {success: false, error: 'no_checkbox_found', debug: 'agreements_found:' + !!agreementsContainer + ',uses_count:' + allUses.length};
     })()
     '''
+    agree_clicked = False
     try:
         result = await tab.evaluate(agree_js)
         # Handle case where evaluate returns a list instead of dict
         if isinstance(result, list) and len(result) > 0:
             result = result[0] if isinstance(result[0], dict) else None
         if result and isinstance(result, dict) and result.get('success'):
-            debug.log(f"[HKTICKETING TYPE02] Agree checkbox: {result.get('action')}")
+            action = str(result.get('action') or '')
+            agree_clicked = 'clicked' in action
+            debug.log(f"[HKTICKETING TYPE02] Agree checkbox: {action}")
         else:
             debug_info = result.get('debug', '') if result and isinstance(result, dict) else ''
             debug.log(f"[HKTICKETING TYPE02] Agree checkbox not found ({debug_info}), continuing...")
     except Exception as exc:
         debug.log(f"[HKTICKETING TYPE02] Agree checkbox error: {exc}")
 
-    await asyncio.sleep(0.5)
-
-    # Step 3: Click "同意" button in popup dialog (appears after checkbox click)
+    # Step 3: Poll for "同意" button in popup dialog (only poll if checkbox was clicked)
     popup_agree_js = '''
     (function() {
         // Look for popup dialog with "同意" button
@@ -2245,25 +2230,31 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
                 }
             }
         }
-        // No popup found - might not have appeared yet or already dismissed
-        return {success: false, error: 'no_popup_agree_button'};
+        return null;
     })()
     '''
     try:
-        result = await tab.evaluate(popup_agree_js)
-        # Handle case where evaluate returns a list instead of dict
+        popup_timeout = 0.8 if agree_clicked else 0.05
+        result = await nodriver_wait_for_js_condition(tab, popup_agree_js, config_dict, timeout=popup_timeout, interval=0.05)
         if isinstance(result, list) and len(result) > 0:
             result = result[0] if isinstance(result[0], dict) else None
         if result and isinstance(result, dict) and result.get('success'):
             debug.log(f"[HKTICKETING TYPE02] Popup agree button clicked: {result.get('text')}")
-            await asyncio.sleep(0.5)  # Wait for popup to close
-        else:
-            # No popup is normal - it only appears after checkbox click
-            pass
+            # Poll until popup disappears instead of fixed 0.5s + 0.3s sleep
+            await nodriver_wait_for_js_condition(tab, '''
+                (function() {
+                    const buttons = document.querySelectorAll('button.bui-btn-large.bui-btn-primary, button.mz-button');
+                    for (const btn of buttons) {
+                        const text = (btn.textContent || btn.innerText || '').trim();
+                        if ((text === '同意' || text.includes('我同意') || text.includes('確認同意')) && btn.offsetParent !== null) {
+                            return false;
+                        }
+                    }
+                    return true;
+                })()
+            ''', config_dict, timeout=0.8, interval=0.05)
     except Exception as exc:
         debug.log(f"[HKTICKETING TYPE02] Popup agree button error: {exc}")
-
-    await asyncio.sleep(0.3)
 
     # Step 4: Click submit button (分配座位)
     submit_js = '''
@@ -2317,6 +2308,12 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
     })()
     '''
     try:
+        pre_submit_url = ""
+        try:
+            pre_submit_url = await tab.evaluate('window.location.href') or ""
+        except Exception:
+            pre_submit_url = str(tab.target.url or "") if tab and tab.target else ""
+
         result = await tab.evaluate(submit_js)
         # Handle case where evaluate returns a list instead of dict
         if isinstance(result, list) and len(result) > 0:
@@ -2324,18 +2321,14 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
         if result and isinstance(result, dict) and result.get('success'):
             debug.log(f"[HKTICKETING TYPE02] Submit button clicked: {result.get('text')}")
 
-            # Wait and check if redirected to checkout page
-            await asyncio.sleep(1.5)
-            try:
-                current_url = await tab.evaluate('window.location.href')
-                if '#/generateSeat' in str(current_url):
-                    print("[HKTICKETING TYPE02] Successfully entered checkout page!")
-                    return True
-                elif '#/confirmOrder' in str(current_url):
-                    # Still on confirm page, might need to retry
-                    debug.log("[HKTICKETING TYPE02] Still on confirm page, will retry...")
-            except Exception:
-                pass
+            # Poll for SPA route transition instead of fixed 1.5s sleep
+            _, current_url = await nodriver_wait_for_url_change(tab, pre_submit_url, config_dict, timeout=2.0, interval=0.05)
+            if '#/generateSeat' in str(current_url):
+                print("[HKTICKETING TYPE02] Successfully entered checkout page!")
+                return True
+            elif '#/confirmOrder' in str(current_url):
+                # Still on confirm page, might need to retry
+                debug.log("[HKTICKETING TYPE02] Still on confirm page, will retry...")
 
             return True
         else:
@@ -2425,7 +2418,8 @@ async def nodriver_hkticketing_url_redirect(tab, url, config_dict):
 
             reload_interval = util.get_reload_interval(config_dict)
             if reload_interval > 0:
-                await asyncio.sleep(reload_interval)
+                if await asyncio_sleep_with_pause_check(reload_interval, config_dict):
+                    return is_redirected
 
             if is_redirected:
                 break
@@ -2436,13 +2430,15 @@ async def nodriver_hkticketing_url_redirect(tab, url, config_dict):
         is_need_refresh = False
 
         try:
-            html_body = await tab.get_content()
-            if html_body:
-                for each_redirect_string in content_redirect_string_list:
-                    if each_redirect_string in html_body:
-                        is_need_refresh = True
-                        break
-        except Exception as exc:
+            # Lightweight JS text probe instead of full-page tab.get_content()
+            keywords_json = json.dumps(content_redirect_string_list)
+            is_need_refresh = bool(await tab.evaluate(f'''
+                (() => {{
+                    const t = (document.body && (document.body.innerText || document.body.textContent)) || '';
+                    return {keywords_json}.some(k => t.includes(k));
+                }})()
+            '''))
+        except Exception:
             pass
 
         if is_need_refresh:
@@ -2481,13 +2477,15 @@ async def nodriver_hkticketing_content_refresh(tab, url, config_dict):
 
         is_need_refresh = False
         try:
-            html_body = await tab.get_content()
-            if html_body:
-                for each_retry_string in HKTICKETING_CONTENT_RETRY_STRING_LIST:
-                    if each_retry_string in html_body:
-                        is_need_refresh = True
-                        break
-        except Exception as exc:
+            # Lightweight JS text probe instead of full-page tab.get_content()
+            retry_json = json.dumps(HKTICKETING_CONTENT_RETRY_STRING_LIST)
+            is_need_refresh = bool(await tab.evaluate(f'''
+                (() => {{
+                    const t = (document.body && (document.body.innerText || document.body.textContent)) || '';
+                    return {retry_json}.some(k => t.includes(k));
+                }})()
+            '''))
+        except Exception:
             pass
 
         if is_need_refresh:
@@ -2501,7 +2499,7 @@ async def nodriver_hkticketing_content_refresh(tab, url, config_dict):
 
             reload_interval = util.get_reload_interval(config_dict)
             if reload_interval > 0:
-                await asyncio.sleep(reload_interval)
+                await asyncio_sleep_with_pause_check(reload_interval, config_dict)
 
     return is_redirected
 

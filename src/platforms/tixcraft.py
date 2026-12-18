@@ -24,9 +24,11 @@ from zendriver import cdp
 
 import util
 from nodriver_common import (
+    asyncio_sleep_with_pause_check,
     check_and_handle_pause,
     sleep_with_pause_check,
     convert_remote_object,
+    CONST_NATIVE_INPUT_SETTER_JS,
     nodriver_check_checkbox,
     nodriver_check_checkbox_enhanced,
     nodriver_current_url,
@@ -84,6 +86,46 @@ CONST_TICKETMASTER_CAPTCHA_WAIT_SEC = 6.0
 # Seconds nodriver_fill_verify_form waits for TixCraft's jQuery submit handler
 # before submitting anyway (the handler may be undetectable after a site change).
 CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC = 3.0
+
+CONST_TIXCRAFT_CAPTCHA_IMAGE_ID = "TicketForm_verifyCode-image"
+CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR = "#TicketForm_verifyCode"
+CONST_TIXCRAFT_CAPTCHA_ERROR_KEYWORDS = (
+    "verification code",
+    "incorrect",
+    "try again",
+    "captcha",
+    "wrong code",
+    "驗證碼",
+    "验证码",
+    "認証コード",
+    "確認コード",
+)
+
+# Stage 6: batch-read all ticket quantity selects in one CDP round-trip.
+CONST_TIXCRAFT_TICKET_SELECTS_JS = '''
+(() => {
+    let selects = Array.from(document.querySelectorAll('.mobile-select'));
+    if (selects.length === 0) {
+        selects = Array.from(document.querySelectorAll('select[id*="TicketForm_ticketPrice_"]'));
+    }
+    return selects.map((sel, idx) => {
+        const row = sel.closest ? sel.closest('tr') : null;
+        const nameEl = row ? (row.querySelector('h4') || row.querySelector('td.fcBlue')) : null;
+        return {
+            index: idx,
+            id: sel.id || '',
+            disabled: !!sel.disabled,
+            value: sel.value || '0',
+            nameHtml: nameEl ? nameEl.outerHTML : '',
+            options: Array.from(sel.options).map((opt) => ({
+                value: opt.value || '',
+                text: (opt.textContent || '').trim(),
+                disabled: !!opt.disabled,
+            })),
+        };
+    });
+})()
+'''
 
 
 # Keywords that identify serial-number / membership-code / promo-code style
@@ -245,6 +287,33 @@ def _is_page_reload_enabled(config_dict, debug, log_tag):
     return False
 
 
+async def _tixcraft_wait_game_list(tab, config_dict=None, timeout=2.0):
+    """Stage 4: wait until #gameList rows appear or the container finishes loading.
+
+    Exits immediately once rows exist or document.readyState === 'complete' with
+    #gameList present (e.g. empty/coming-soon list), avoiding multi-second waits
+    on every reload cycle.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            ready = await tab.evaluate('''
+                (() => {
+                    if (document.querySelector('#gameList > table > tbody > tr')) return 'rows';
+                    if (document.readyState === 'complete' && document.querySelector('#gameList')) return 'empty';
+                    return 'loading';
+                })()
+            ''')
+            if ready in ('rows', 'empty'):
+                return ready == 'rows'
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        if await asyncio_sleep_with_pause_check(0.05, config_dict):
+            return False
+
+
 async def nodriver_tixcraft_redirect(tab, url):
     ret = False
     game_name = ""
@@ -274,13 +343,10 @@ async def nodriver_tixcraft_redirect(tab, url):
             print("redirect to new url:", entry_url)
             try:
                 await tab.get(entry_url)
-                # 等待日期列表出現，確保頁面載入完成
-                try:
-                    await tab.wait_for('#gameList > table > tbody > tr', timeout=5)
-                except:
-                    pass  # timeout 沒關係，讓後續邏輯處理
+                # Stage 4: exit as soon as rows or finished #gameList render
+                await _tixcraft_wait_game_list(tab, timeout=2.5)
                 ret = True
-            except Exception as exec1:
+            except Exception:
                 pass
     return ret
 
@@ -633,17 +699,21 @@ async def nodriver_ticketmaster_get_ticketPriceList(tab, config_dict):
         debug.log("[TICKETMASTER TICKET] mapContainer found")
 
         # Phase 2: Wait for loading to finish (check if loadingmap disappears)
-        max_wait = 10  # 10 seconds max
-        for i in range(max_wait):
+        # Stage 5: poll at 0.1s instead of 1.0s to cut up to 900ms latency
+        start_wait = time.monotonic()
+        deadline = start_wait + 10.0
+        while True:
             loading = await tab.query_selector('#loadingmap')
             if not loading:
-                if i > 0:
-                    debug.log(f"[TICKETMASTER TICKET] Loading finished after {i}s")
+                elapsed = time.monotonic() - start_wait
+                if elapsed >= 0.1:
+                    debug.log(f"[TICKETMASTER TICKET] Loading finished after {elapsed:.2f}s")
                 break
-            await tab.sleep(1)
-        else:
-            # Timeout after 10 seconds
-            debug.log("[TICKETMASTER TICKET] Loading timeout after 10s")
+            if time.monotonic() >= deadline:
+                debug.log("[TICKETMASTER TICKET] Loading timeout after 10s")
+                break
+            if await asyncio_sleep_with_pause_check(0.1, config_dict):
+                return None
 
         # Phase 3: Try to find ticketPriceList
         table_element = await tab.query_selector('#ticketPriceList')
@@ -688,27 +758,38 @@ async def nodriver_ticketmaster_date_auto_select(tab, config_dict):
 
     # Query date list
     # Ticketmaster.sg uses a table structure: #gameList tbody tr
-    # Wait for dynamic content to load (max 5 seconds)
+    # Stage 4: poll at 0.1s and exit early when #gameList is already loaded empty
     area_list = None
-    max_attempts = 10
-    for attempt in range(max_attempts):
+    start_wait = time.monotonic()
+    deadline = start_wait + 5.0
+    first_exc_logged = False
+    while True:
         try:
             area_list = await tab.query_selector_all('#gameList tbody tr')
             if area_list and len(area_list) > 0:
-                debug.log(f"[TICKETMASTER DATE] Found date list after {attempt * 0.5}s")
+                debug.log(f"[TICKETMASTER DATE] Found date list after {time.monotonic() - start_wait:.2f}s")
                 break
-            await asyncio.sleep(0.5)
+            is_empty_ready = await tab.evaluate(
+                "document.readyState === 'complete' && document.querySelector('#gameList') !== null"
+            )
+            if is_empty_ready is True:
+                break
         except Exception as exc:
-            if attempt == 0:
+            if not first_exc_logged:
                 debug.log(f"[TICKETMASTER DATE] Waiting for date list to load... ({exc})")
-            await asyncio.sleep(0.5)
+                first_exc_logged = True
+        if time.monotonic() >= deadline:
+            break
+        if await asyncio_sleep_with_pause_check(0.1, config_dict):
+            return False
 
     if not area_list:
-        debug.log(f"[TICKETMASTER DATE] Failed to find date list after {max_attempts * 0.5}s")
+        debug.log(f"[TICKETMASTER DATE] Failed to find date list after {time.monotonic() - start_wait:.2f}s")
         return False
 
     matched_blocks = None
     formated_area_list = []
+    formated_area_list_text = []
 
     if not area_list or len(area_list) == 0:
         debug.log("[TICKETMASTER DATE] No dates found on page")
@@ -716,12 +797,24 @@ async def nodriver_ticketmaster_date_auto_select(tab, config_dict):
 
     debug.log(f"[TICKETMASTER DATE] Found {len(area_list)} date blocks")
 
+    # Stage 4: batch fetch row HTML in one CDP call (avoids 2x sequential get_html per row)
+    all_row_htmls = None
+    try:
+        all_row_htmls = await tab.evaluate(
+            "(() => Array.from(document.querySelectorAll('#gameList tbody tr')).map((r) => r.outerHTML))()"
+        )
+    except Exception:
+        pass
+
     # Filter date blocks
-    for row in area_list:
+    for i, row in enumerate(area_list):
         try:
-            row_html = await row.get_html()
+            if all_row_htmls and i < len(all_row_htmls):
+                row_html = all_row_htmls[i]
+            else:
+                row_html = await row.get_html()
             row_text = util.remove_html_tags(row_html)
-        except:
+        except Exception:
             break
 
         if not row_text:
@@ -745,21 +838,12 @@ async def nodriver_ticketmaster_date_auto_select(tab, config_dict):
 
         if row_is_enabled:
             formated_area_list.append(row)
+            formated_area_list_text.append(row_text)
 
     debug.log(f"[TICKETMASTER DATE] {len(formated_area_list)} available dates after filtering")
 
     # Get date_auto_fallback setting (default: False = strict mode)
     date_auto_fallback = config_dict.get('date_auto_fallback', False)
-
-    # Build text list for keyword matching
-    formated_area_list_text = []
-    for row in formated_area_list:
-        try:
-            row_html = await row.get_html()
-            row_text = util.remove_html_tags(row_html)
-            formated_area_list_text.append(row_text)
-        except:
-            formated_area_list_text.append("")
 
     # T004-T008: Early return pattern (Feature 003)
     if not date_keyword:
@@ -878,7 +962,7 @@ async def nodriver_ticketmaster_date_auto_select(tab, config_dict):
                 debug.log("[TICKETMASTER DATE] Clicked 'See Tickets' link")
 
                 # Handle new tab (close only what this click opened)
-                await tab.sleep(0.3)
+                await asyncio_sleep_with_pause_check(0.15, config_dict)
                 for extra_tab in list(tab.browser.tabs):
                     extra_id = getattr(getattr(extra_tab, "target", None), "target_id", None)
                     if not extra_id or extra_id in known_target_ids:
@@ -888,7 +972,7 @@ async def nodriver_ticketmaster_date_auto_select(tab, config_dict):
                         debug.log("[TICKETMASTER DATE] Closed the tab opened by the click")
                     except Exception:
                         pass
-                    await tab.sleep(0.2)
+                    await asyncio_sleep_with_pause_check(0.05, config_dict)
 
         except Exception as exc:
             debug.log(f"[TICKETMASTER DATE] Failed to click link: {exc}")
@@ -901,14 +985,15 @@ async def nodriver_ticketmaster_date_auto_select(tab, config_dict):
             # path does. The main loop spins every 50ms, so reloading without a
             # delay here means 2-3 page loads per second while waiting for a
             # sale to open -- exactly what trips Ticketmaster's EPS block
-            # (issue #378). sleep_with_pause_check keeps the pause button
+            # (issue #378). asyncio_sleep_with_pause_check keeps the pause button
             # responsive during the wait.
             reload_interval = util.get_reload_interval(config_dict)
             if reload_interval > 0:
-                await sleep_with_pause_check(tab, reload_interval, config_dict)
+                if await asyncio_sleep_with_pause_check(reload_interval, config_dict):
+                    return is_date_clicked
             await tab.reload()
-            await tab.sleep(0.3)
-        except:
+            await asyncio_sleep_with_pause_check(0.1, config_dict)
+        except Exception:
             pass
 
     return is_date_clicked
@@ -976,17 +1061,19 @@ async def nodriver_ticketmaster_area_auto_select(tab, config_dict, zone_info):
             await tab.evaluate(click_area_javascript)
 
             # Wait for AJAX to load ticketPriceList (areaTicket executes AJAX request)
-            max_wait = 5  # 5 seconds max
-            for i in range(max_wait):
-                await tab.sleep(1)
-
-                # Check if ticketPriceList has loaded
+            # Stage 5: poll at 0.1s instead of sleeping a blind 1.0s before first check
+            start_wait = time.monotonic()
+            deadline = start_wait + 5.0
+            while True:
                 price_list = await tab.query_selector('#ticketPriceList')
                 if price_list:
-                    debug.log(f"[TICKETMASTER AREA] ticketPriceList loaded after {i+1}s")
+                    debug.log(f"[TICKETMASTER AREA] ticketPriceList loaded after {time.monotonic() - start_wait:.2f}s")
                     break
-            else:
-                debug.log("[TICKETMASTER AREA] Timeout waiting for ticketPriceList (5s)")
+                if time.monotonic() >= deadline:
+                    debug.log("[TICKETMASTER AREA] Timeout waiting for ticketPriceList (5s)")
+                    break
+                if await asyncio_sleep_with_pause_check(0.1, config_dict):
+                    return
 
             debug.log(f"[TICKETMASTER AREA] Selected zone: {target_area}")
 
@@ -1004,9 +1091,10 @@ async def nodriver_ticketmaster_area_auto_select(tab, config_dict, zone_info):
             try:
                 reload_interval = util.get_reload_interval(config_dict)
                 if reload_interval > 0:
-                    await tab.sleep(reload_interval)
+                    if await asyncio_sleep_with_pause_check(reload_interval, config_dict):
+                        return
                 await tab.reload()
-            except:
+            except Exception:
                 pass
         elif not area_keyword:
             # No keyword but no areas → likely a data parsing issue, don't reload
@@ -1171,14 +1259,13 @@ async def nodriver_ticketmaster_assign_ticket_number(tab, config_dict):
             else:
                 debug.log(f"[TICKETMASTER TICKET] Set ticket number to: {selected}")
 
-            # Click autoMode button
-            await tab.sleep(0.1)
+            # Click autoMode button immediately (change event is synchronous)
             try:
                 auto_mode_button = await tab.query_selector('#autoMode')
                 if auto_mode_button:
                     await auto_mode_button.click()
                     debug.log("[TICKETMASTER TICKET] Clicked #autoMode button")
-            except:
+            except Exception:
                 pass
             return True
         else:
@@ -1210,7 +1297,7 @@ async def _wait_for_captcha_input(tab):
             pass
         if time.monotonic() >= deadline:
             return False
-        await tab.sleep(0.5)
+        await asyncio.sleep(0.1)
 
 
 async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
@@ -1273,13 +1360,11 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
 
         # The caller marks this URL done once we return, so an input that has
         # not rendered yet must be waited for here, not skipped.
+        # Canvas reader already awaits image decode, so no blind post-input sleep.
         if not await _wait_for_captcha_input(tab):
             print("[TICKETMASTER CAPTCHA] Captcha input did not appear. "
                   "Please enter the captcha manually.")
             return False
-
-        # Once the input is there, give the captcha image a moment to draw.
-        await asyncio.sleep(random.uniform(0.5, 1.0))
 
         for redo_ocr in range(99):
             try:
@@ -1298,11 +1383,20 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
                 if is_form_submitted:
                     debug.log("[TICKETMASTER CAPTCHA] Form submitted")
 
-                    # Poll for alert event (max 2 seconds)
-                    for wait_i in range(10):
-                        await asyncio.sleep(0.2)
+                    # Stage 7: poll alert or URL transition at 0.1s (exit immediately on navigation)
+                    navigated = False
+                    for _ in range(20):
+                        if await asyncio_sleep_with_pause_check(0.1, config_dict):
+                            return True
                         if alert_state["detected"]:
                             break
+                        if tab.target and tab.target.url != current_url:
+                            navigated = True
+                            break
+
+                    if navigated:
+                        debug.log("[TICKETMASTER CAPTCHA] URL changed after submit, exiting OCR loop")
+                        break
 
                     debug.log(f"[TICKETMASTER CAPTCHA] alert_state={alert_state}")
 
@@ -1312,8 +1406,7 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
                     if error_detected:
                         debug.log("[TICKETMASTER CAPTCHA] Captcha error detected, retrying...")
 
-                        await asyncio.sleep(0.3)
-                        await nodriver_tixcraft_reload_captcha(tab, domain_name)
+                        await nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict)
                         previous_answer = None
                         fail_count = 0
                         total_fail_count += 1
@@ -1323,7 +1416,6 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
                             await nodriver_tixcraft_keyin_captcha_code(tab, config_dict=config_dict)
                             break
 
-                        await asyncio.sleep(random.uniform(0.5, 1.0))
                         continue
 
                     # Check for Ticketmaster custom error modal (not native alert)
@@ -1411,11 +1503,8 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
                                 else:
                                     debug.log("[TICKETMASTER CAPTCHA] Could not dismiss modal")
 
-                            # Reset state for retry
-                            await asyncio.sleep(0.3)
-
-                            # Reload captcha for new image
-                            await nodriver_tixcraft_reload_captcha(tab, domain_name)
+                            # Reload captcha for new image (awaits full image load)
+                            await nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict)
                             previous_answer = None
                             fail_count = 0
                             total_fail_count += 1
@@ -1426,7 +1515,6 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
                                 await nodriver_tixcraft_keyin_captcha_code(tab, config_dict=config_dict)
                                 break
 
-                            await asyncio.sleep(random.uniform(0.5, 1.0))
                             continue  # Retry OCR
 
                     except Exception as modal_exc:
@@ -1454,16 +1542,15 @@ async def nodriver_ticketmaster_captcha(tab, config_dict, ocr, captcha_browser):
                     await nodriver_tixcraft_keyin_captcha_code(tab, config_dict=config_dict)
                     break
 
-                # Refresh captcha after 3 consecutive failures with same answer
+                # Refresh captcha after 3 consecutive failures (reload awaits image decode)
                 if fail_count >= 3:
                     debug.log("[TICKETMASTER CAPTCHA] 3 consecutive failures, reloading captcha...")
-                    await nodriver_tixcraft_reload_captcha(tab, domain_name)
+                    await nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict)
                     fail_count = 0
                     previous_answer = None  # Reset to allow fresh OCR
-                    await asyncio.sleep(random.uniform(0.8, 1.2))  # Wait for new captcha to load
                 else:
-                    # Wait between retries to allow canvas to fully load
-                    await asyncio.sleep(random.uniform(0.3, 0.5))
+                    if await asyncio_sleep_with_pause_check(0.1, config_dict):
+                        break
 
                 # Check if URL changed
                 new_url = tab.target.url
@@ -1510,9 +1597,10 @@ async def nodriver_fill_verify_form(tab, config_dict, inferred_answer_string, fa
 
     try:
         # Check if input field exists and get current value
+        selector_js = json.dumps(input_text_css)
         input_info = await tab.evaluate(f'''
-            (function() {{
-                var input = document.querySelector("{input_text_css}");
+            (() => {{
+                const input = document.querySelector({selector_js});
                 if (input) {{
                     const form = input.closest("form");
                     const $ = window.jQuery;
@@ -1546,7 +1634,7 @@ async def nodriver_fill_verify_form(tab, config_dict, inferred_answer_string, fa
                 _state["verify_ready_wait"] = ready_wait
             if time.time() - ready_wait[1] < CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC:
                 debug.log("[VERIFY FORM] Page still loading, waiting before submit")
-                await asyncio.sleep(check_input_interval)
+                await asyncio_sleep_with_pause_check(min(0.05, check_input_interval), config_dict)
                 return is_answer_sent, fail_list
             debug.log(f"[VERIFY FORM] Submit handler not detected after {CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC:.0f}s, submitting anyway")
         else:
@@ -1560,31 +1648,31 @@ async def nodriver_fill_verify_form(tab, config_dict, inferred_answer_string, fa
         if len(inferred_answer_string) > 0:
             # Fill the answer if different from current value
             if inputed_value != inferred_answer_string:
-                # Clear and fill using JavaScript
-                await tab.evaluate(f'''
-                    (function() {{
-                        var input = document.querySelector("{input_text_css}");
-                        if (input) {{
-                            input.value = "";
-                            input.value = {json.dumps(inferred_answer_string)};
-                            input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        }}
+                # Stage 8: fill via shared native input setter and verify
+                filled_ok = await tab.evaluate(f'''
+                    (() => {{
+                        {CONST_NATIVE_INPUT_SETTER_JS}
+                        const input = document.querySelector({selector_js});
+                        if (!input || input.disabled) return false;
+                        return setNativeInputValue(input, {json.dumps(inferred_answer_string)});
                     }})()
                 ''')
-
+                if filled_ok is not True:
+                    debug.log("[VERIFY FORM] Native input setter did not confirm value, skipping submit")
+                    return is_answer_sent, fail_list
                 debug.log(f"[VERIFY FORM] Filled answer: {inferred_answer_string}")
 
             # Submit the form
+            pre_submit_url = tab.target.url if hasattr(tab, "target") and tab.target else ""
             is_button_clicked = False
 
             if submit_by_enter:
                 # Submit by pressing Enter
                 await tab.evaluate(f'''
-                    (function() {{
-                        var input = document.querySelector("{input_text_css}");
+                    (() => {{
+                        const input = document.querySelector({selector_js});
                         if (input) {{
-                            var event = new KeyboardEvent('keydown', {{
+                            const event = new KeyboardEvent('keydown', {{
                                 key: 'Enter',
                                 code: 'Enter',
                                 keyCode: 13,
@@ -1594,7 +1682,7 @@ async def nodriver_fill_verify_form(tab, config_dict, inferred_answer_string, fa
                             input.dispatchEvent(event);
 
                             // Also try form submit
-                            var form = input.closest('form');
+                            const form = input.closest('form');
                             if (form) {{
                                 form.submit();
                             }}
@@ -1620,20 +1708,25 @@ async def nodriver_fill_verify_form(tab, config_dict, inferred_answer_string, fa
                 fail_list.append(inferred_answer_string)
                 debug.log(f"[VERIFY FORM] Answer sent, attempt #{len(fail_list)}")
 
-                # Wait and check for alert
-                await asyncio.sleep(0.3)
+                # Stage 8: exit immediately on URL transition instead of a blind 300ms sleep
+                for _ in range(5):
+                    if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                        break
+                    cur_url = tab.target.url if hasattr(tab, "target") and tab.target else ""
+                    if pre_submit_url and cur_url and cur_url != pre_submit_url:
+                        break
         else:
             # No answer to fill, just focus the input
             if len(inputed_value) == 0:
                 await tab.evaluate(f'''
-                    (function() {{
-                        var input = document.querySelector("{input_text_css}");
+                    (() => {{
+                        const input = document.querySelector({selector_js});
                         if (input && document.activeElement !== input) {{
                             input.focus();
                         }}
                     }})()
                 ''')
-                await asyncio.sleep(check_input_interval)
+                await asyncio_sleep_with_pause_check(check_input_interval, config_dict)
                 debug.log("[VERIFY FORM] No answer, focused input field")
 
     except Exception as exc:
@@ -1694,7 +1787,8 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
     if _state and _state.get("sold_out_cooldown_until", 0) > time.time():
         remaining = _state["sold_out_cooldown_until"] - time.time()
         debug.log(f"[DATE SELECT] Sold out cooldown active, waiting {remaining:.1f}s...")
-        await asyncio.sleep(remaining)
+        if await asyncio_sleep_with_pause_check(remaining, config_dict):
+            return False
         _state["sold_out_cooldown_until"] = 0  # Reset after waiting
 
     # T003: Check main switch (defensive programming)
@@ -1722,17 +1816,12 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
 
     area_list = None
     if check_game_detail:
-        # 智慧等待：等待日期列表出現
-        # 注意：從 /activity/detail/ redirect 過來時，redirect 函數已經等待過了
-        # 這裡再等待一次是為了處理直接進入 /activity/game/ 頁面的情況
-        try:
-            await tab.wait_for('#gameList > table > tbody > tr', timeout=3)
-        except:
-            pass  # timeout 沒關係，繼續嘗試讀取
+        # Stage 4: exit immediately once rows render or #gameList finishes empty
+        await _tixcraft_wait_game_list(tab, config_dict, timeout=2.0)
 
         try:
             area_list = await tab.query_selector_all('#gameList > table > tbody > tr')
-        except:
+        except Exception:
             pass
 
     # Language detection for coming soon
@@ -1754,26 +1843,36 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
 
     matched_blocks = None
     formated_area_list = None
+    row_href_by_element = {}
 
     if area_list and len(area_list) > 0:
         formated_area_list = []
         formated_area_list_text = []
-        # Batch fetch all row HTML in one CDP round-trip (~9-16x faster than sequential get_html())
-        all_row_htmls = None
+        # Stage 4: batch fetch row HTML and button[data-href] in one CDP round-trip
+        all_row_meta = None
         try:
-            all_row_htmls = await tab.evaluate(
-                "Array.from(document.querySelectorAll('#gameList > table > tbody > tr')).map(r => r.outerHTML)"
-            )
-        except:
+            all_row_meta = await tab.evaluate('''
+                (() => Array.from(document.querySelectorAll('#gameList > table > tbody > tr')).map((r) => {
+                    const btn = r.querySelector('button[data-href]');
+                    return {
+                        html: r.outerHTML,
+                        dataHref: btn ? (btn.getAttribute('data-href') || '') : '',
+                    };
+                }))()
+            ''')
+        except Exception:
             pass
         for i, row in enumerate(area_list):
             try:
-                if all_row_htmls and i < len(all_row_htmls):
-                    row_html = all_row_htmls[i]
+                if all_row_meta and i < len(all_row_meta):
+                    row_html = all_row_meta[i].get('html', '')
+                    cached_href = all_row_meta[i].get('dataHref', '')
+                    if cached_href:
+                        row_href_by_element[id(row)] = cached_href
                 else:
                     row_html = await row.get_html()
                 row_text = util.remove_html_tags(row_html)
-            except:
+            except Exception:
                 break
 
             if row_text and not util.reset_row_text_if_match_keyword_exclude(config_dict, row_text):
@@ -1918,27 +2017,21 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
             debug.log("[DATE SELECT] Trying button[data-href] method within target_area...")
 
             # Method 1: button[data-href] within target_area (tixcraft/indievox specific)
-            # 使用 NoDriver Element API 取得 data-href
-            button_with_href = await target_area.query_selector('button[data-href]')
-            data_href = None
-            if button_with_href:
-                # 更新元素以確保屬性載入
-                await button_with_href.update()
-                button_attrs = button_with_href.attrs or {}
-                data_href = button_attrs.get('data-href')
+            # Stage 4: reuse cached data-href from batch fetch to skip 2 extra CDP round-trips
+            data_href = row_href_by_element.get(id(target_area))
+            if not data_href:
+                button_with_href = await target_area.query_selector('button[data-href]')
+                if button_with_href:
+                    await button_with_href.update()
+                    button_attrs = button_with_href.attrs or {}
+                    data_href = button_attrs.get('data-href')
 
-                if debug.enabled:
-                    if data_href:
-                        debug.log(f"[DATE SELECT] button[data-href] found in target_area: {data_href}")
-                    else:
-                        debug.log("[DATE SELECT] button[data-href] found but no href value")
-
-                if data_href:
-                    debug.log("[DATE SELECT] Navigating via button[data-href]...")
-                    await tab.get(data_href)
-                    is_date_clicked = True
-                    click_method_used = "button[data-href]"
-                    debug.log("[DATE SELECT] Successfully navigated via button[data-href]")
+            if data_href:
+                debug.log(f"[DATE SELECT] Navigating via button[data-href]: {data_href}")
+                await tab.get(data_href)
+                is_date_clicked = True
+                click_method_used = "button[data-href]"
+                debug.log("[DATE SELECT] Successfully navigated via button[data-href]")
             else:
                 debug.log("[DATE SELECT] No button[data-href] in target_area, will try fallback methods")
         except Exception as e:
@@ -1991,7 +2084,8 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
         interval = util.get_reload_interval(config_dict)
         if interval > 0:
             debug.log(f"[DATE SELECT] Waiting {interval}s before reload...")
-            await asyncio.sleep(interval)
+            if await asyncio_sleep_with_pause_check(interval, config_dict):
+                return is_date_clicked
 
         debug.log(f"[DATE SELECT] No date selected, reloading page...")
         try:
@@ -2114,28 +2208,30 @@ async def nodriver_tixcraft_area_auto_select(tab, url, config_dict):
     else:
         target_area = util.get_target_item_from_matched_list(matched_blocks, auto_select_mode)
     if target_area:
-        # T013: Log selected area with selection type
+        # T013: Log selected area with selection type (reuse batch text cache to avoid extra CDP call)
         if debug.enabled:
             try:
-                # Element.text is a property and there is no inner_text attribute;
-                # awaiting either raised and was swallowed, so this line never logged.
-                area_html = await target_area.get_html()
-                area_text = util.remove_html_tags(area_html)
+                area_text = ""
+                if area_list_cache and area_text_cache and target_area in area_list_cache:
+                    area_text = area_text_cache[area_list_cache.index(target_area)].get('text', '')
+                if not area_text:
+                    area_html = await target_area.get_html()
+                    area_text = util.remove_html_tags(area_html)
                 area_text = area_text[:80] if area_text else "Unknown"
                 selection_type = "fallback" if is_fallback_selection else "keyword match"
                 debug.log(f"[AREA SELECT] Selected area: {area_text} ({selection_type})")
-            except:
+            except Exception:
                 pass  # If text extraction fails, skip logging
 
         try:
             await target_area.click()
-        except:
+        except Exception:
             try:
                 # Element.apply, not Element.evaluate: zendriver defines
                 # evaluate on Tab only and Element.__getattr__ returns None for
                 # unknown names, so .evaluate(...) is a TypeError.
                 await target_area.apply('(el) => el.click()')
-            except:
+            except Exception:
                 pass
 
     # Auto refresh if needed (simple wait mode, consistent with TicketPlus/iBon/FamiTicket)
@@ -2143,7 +2239,8 @@ async def nodriver_tixcraft_area_auto_select(tab, url, config_dict):
         interval = util.get_reload_interval(config_dict)
         if interval > 0:
             debug.log(f"[AREA SELECT] Waiting {interval}s before reload...")
-            await asyncio.sleep(interval)
+            if await asyncio_sleep_with_pause_check(interval, config_dict):
+                return
 
         debug.log(f"[AREA SELECT] Page reloading...")
         try:
@@ -2397,276 +2494,157 @@ async def nodriver_tixcraft_assign_ticket_number(tab, config_dict):
     """
     # 函數開始時檢查暫停
     if await check_and_handle_pause(config_dict):
-        return False
+        return False, None, None
 
     debug = util.create_debug_logger(config_dict)
     is_ticket_number_assigned = False
 
-    # 等待票券選擇器出現（智慧等待，取代固定 0.5 秒延遲）
+    # 等待票券選擇器出現（智慧等待，取代固定延遲）
     try:
         await tab.wait_for('.mobile-select, select[id*="TicketForm_ticketPrice_"]', timeout=2)
-    except:
-        pass  # Continue even if timeout, will try to find selectors below
+    except Exception:
+        pass  # Continue even if timeout, will try to read selectors below
 
-    # 查找票券選擇器
-    form_select_list = []
+    # Stage 6: batch-read all ticket selects, options, values, and row names in ONE CDP call
+    selects_meta = []
     try:
-        form_select_list = await tab.query_selector_all('.mobile-select')
+        raw_meta = await tab.evaluate(CONST_TIXCRAFT_TICKET_SELECTS_JS)
+        if isinstance(raw_meta, list):
+            selects_meta = raw_meta
     except Exception as exc:
-        debug.log("Failed to find .mobile-select")
+        debug.log(f"[TICKET SELECT] Batch read selects failed: {exc}")
 
-    # 如果沒找到 .mobile-select，嘗試其他選擇器
-    if len(form_select_list) == 0:
-        try:
-            form_select_list = await tab.query_selector_all('select[id*="TicketForm_ticketPrice_"]')
-        except Exception as exc:
-            debug.log("Failed to find ticket selector")
-
-    form_select_count = len(form_select_list)
-
+    form_select_count = len(selects_meta)
     if form_select_count > 0:
         debug.log(f"[TICKET SELECT] Found {form_select_count} select element(s)")
 
-    # Get area keyword configuration
-    import json
     area_keyword = config_dict["area_auto_select"]["area_keyword"].strip()
     area_auto_fallback = config_dict.get('area_auto_fallback', False)
     auto_select_mode = config_dict["area_auto_select"]["mode"]
 
-    # Parse keywords using JSON
     area_keyword_array = util.parse_keyword_string_to_array(area_keyword)
     if area_keyword_array:
         debug.log(f"[TICKET SELECT] Area keywords: {area_keyword_array}")
 
-    # 過濾並收集票種資訊（包含票種名稱）
     valid_ticket_types = []
-    sold_out_keywords = ["選購一空", "已售完", "Sold out", "No tickets available", "空席なし", "完売した"]
+    sold_out_keywords = {"選購一空", "已售完", "Sold out", "No tickets available", "空席なし", "完売した"}
 
-    # 使用 NoDriver Element API 檢查每個 select 元素
-    for idx, select_element in enumerate(form_select_list):
-        try:
-            # 更新元素以確保屬性載入
-            await select_element.update()
+    for item in selects_meta:
+        idx = item.get('index', 0)
+        select_id = str(item.get('id') or '')
+        display_id = select_id or f'select_{idx}'
+        if item.get('disabled'):
+            debug.log(f"[TICKET SELECT] Skipping disabled select: {display_id}")
+            continue
 
-            # 檢查 select 是否 disabled
-            select_attrs = select_element.attrs or {}
-            select_id = select_attrs.get('id', f'select_{idx}')
-            is_select_disabled = 'disabled' in select_attrs
+        has_valid_option = any(
+            opt.get('value', '') != "0"
+            and not opt.get('disabled')
+            and opt.get('value', '') not in sold_out_keywords
+            and opt.get('text', '') not in sold_out_keywords
+            for opt in (item.get('options') or [])
+        )
+        if not has_valid_option:
+            debug.log(f"[TICKET SELECT] Skipping select (all options sold out or disabled): {display_id}")
+            continue
 
-            if is_select_disabled:
-                debug.log(f"[TICKET SELECT] Skipping disabled select: {select_id}")
-                continue
+        # Scoped to h4 / td.fcBlue inside the row (avoids pulling remark column)
+        name_html = item.get('nameHtml') or ''
+        ticket_type_name = util.remove_html_tags(name_html) if name_html else ""
 
-            # 檢查 option 元素
-            option_elements = await select_element.query_selector_all('option')
-            has_valid_option = False
-            option_values = []
+        # Apply keyword_exclude before fallback; guard empty name
+        if ticket_type_name and util.reset_row_text_if_match_keyword_exclude(config_dict, ticket_type_name):
+            debug.log(f"[TICKET SELECT] Excluded by keyword_exclude: '{ticket_type_name}'")
+            continue
 
-            for option_element in option_elements:
-                try:
-                    await option_element.update()
-                    option_attrs = option_element.attrs or {}
-                    option_value = option_attrs.get('value', '')
-                    option_text = option_element.text or ''
-                    option_disabled = 'disabled' in option_attrs
-
-                    option_values.append(option_value)
-
-                    # 檢查是否為有效選項
-                    if (option_value != "0" and
-                        not option_disabled and
-                        option_value not in sold_out_keywords and
-                        option_text not in sold_out_keywords):
-                        has_valid_option = True
-
-                except Exception as opt_exc:
-                    debug.log(f"[TICKET SELECT] Error checking option: {opt_exc}")
-                    continue
-
-            if not has_valid_option:
-                debug.log(f"[TICKET SELECT] Skipping select (all options sold out or disabled): {select_id}")
-                continue
-
-            # 嘗試獲取票種名稱（從父元素 <tr> 中的 <h4> 或 <td> 提取）
-            ticket_type_name = ""
-            try:
-                # 查找父元素 <tr>
-                parent_row = select_element
-                for _ in range(5):  # 最多向上查找 5 層
-                    parent_row = parent_row.parent
-                    if parent_row and parent_row.tag.lower() == 'tr':
-                        break
-
-                if parent_row and parent_row.tag.lower() == 'tr':
-                    # Read the whole cell, not Element.text: that property returns
-                    # only the first text node, so a name split across nested tags
-                    # (e.g. <a>full</a>+<a>voucher</a>) would lose everything after
-                    # the first fragment. Stay scoped to the name cell -- widening
-                    # this to the <tr> would pull in the remark column, whose text
-                    # can match keyword_exclude and wipe out every row.
-                    name_element = await parent_row.query_selector('h4')
-                    if not name_element:
-                        name_element = await parent_row.query_selector('td.fcBlue')
-
-                    if name_element:
-                        name_html = await name_element.get_html()
-                        ticket_type_name = util.remove_html_tags(name_html)
-
-            except Exception as name_exc:
-                debug.log(f"[TICKET SELECT] Failed to extract ticket type name: {name_exc}")
-
-            # Apply keyword_exclude here so keyword matching and fallback share one
-            # clean candidate list -- an excluded ticket type can never be picked
-            # by the fallback branch below (same invariant as cityline's
-            # _cityline_collect_available_areas).
-            #
-            # Guard the empty name: is_row_match_keyword reports a match for
-            # empty text, so a ticket type whose name could not be read would
-            # otherwise count as excluded and drop out of the fallback too.
-            if ticket_type_name and util.reset_row_text_if_match_keyword_exclude(config_dict, ticket_type_name):
-                debug.log(f"[TICKET SELECT] Excluded by keyword_exclude: '{ticket_type_name}'")
-                continue
-
-            # 加入 valid_ticket_types
-            valid_ticket_types.append({
-                'select': select_element,
-                'id': select_id,
-                'name': ticket_type_name,
-                'index': idx
-            })
-
-            debug.log(f"[TICKET SELECT] Valid ticket type: {select_id} - '{ticket_type_name}'")
-
-        except Exception as exc:
-            debug.log(f"[TICKET SELECT] Error checking select element: {exc}")
+        valid_ticket_types.append({
+            'id': select_id or None,
+            'name': ticket_type_name,
+            'value': str(item.get('value') or '0'),
+            'index': idx,
+        })
+        debug.log(f"[TICKET SELECT] Valid ticket type: {display_id} - '{ticket_type_name}'")
 
     debug.log(f"[TICKET SELECT] Valid ticket types: {len(valid_ticket_types)}/{form_select_count}")
 
-    if len(valid_ticket_types) == 0:
+    if not valid_ticket_types:
         debug.log("[TICKET SELECT] Warning: All ticket types are sold out or disabled")
         return False, None, None
 
-    # Keyword matching logic (similar to area selection)
     matched_ticket = None
-    is_keyword_matched = False
-
     if area_keyword_array:
         debug.log(f"[TICKET SELECT] Starting keyword matching with {len(area_keyword_array)} keyword(s)")
-
         for keyword_index, keyword_item in enumerate(area_keyword_array):
             debug.log(f"[TICKET SELECT] Checking keyword #{keyword_index + 1}: '{keyword_item}'")
-
-            # Check each valid ticket type
+            keyword_parts = [util.format_keyword_string(kw) for kw in keyword_item.split(' ') if kw]
             for ticket_info in valid_ticket_types:
-                ticket_name = ticket_info['name']
-
-                # Keyword matching (support space-separated AND logic)
-                keyword_parts = keyword_item.split(' ')
-                row_text = util.format_keyword_string(ticket_name)
-                is_match = True
-
-                for kw in keyword_parts:
-                    formatted_kw = util.format_keyword_string(kw)
-                    if formatted_kw not in row_text:
-                        is_match = False
-                        break
-
-                if is_match:
+                row_text = util.format_keyword_string(ticket_info['name'])
+                if keyword_parts and all(kw in row_text for kw in keyword_parts):
                     matched_ticket = ticket_info
-                    is_keyword_matched = True
-                    debug.log(f"[TICKET SELECT]   [OK] Keyword matched: '{ticket_name}'")
+                    debug.log(f"[TICKET SELECT]   [OK] Keyword matched: '{ticket_info['name']}'")
                     break
-
             if matched_ticket:
                 break  # Early return: first match wins
-
         if not matched_ticket:
-            debug.log(f"[TICKET SELECT] All keywords failed to match")
+            debug.log("[TICKET SELECT] All keywords failed to match")
 
-    # Single option auto-select: when only one valid ticket type exists, select it
-    # directly. keyword_exclude was already applied while collecting candidates.
+    # Single option auto-select (keyword_exclude already applied above)
     if not matched_ticket and len(valid_ticket_types) == 1:
         matched_ticket = valid_ticket_types[0]
         debug.log(f"[TICKET SELECT] Single option auto-select: '{matched_ticket['name']}'")
 
-    # Fallback logic (similar to area selection)
     if not matched_ticket:
         if area_keyword_array and not area_auto_fallback:
-            # Strict mode: no keyword match and fallback disabled
-            debug.log(f"[TICKET SELECT] area_auto_fallback=false, fallback is disabled")
-            debug.log(f"[TICKET SELECT] No ticket type selected")
+            debug.log("[TICKET SELECT] area_auto_fallback=false, fallback is disabled")
+            debug.log("[TICKET SELECT] No ticket type selected")
             return False, None, None
-        else:
-            # Fallback enabled or no keyword specified
-            if area_keyword_array:
-                debug.log(f"[TICKET SELECT] area_auto_fallback=true, using fallback selection")
+        if area_keyword_array:
+            debug.log("[TICKET SELECT] area_auto_fallback=true, using fallback selection")
+        matched_ticket = util.get_target_item_from_matched_list(valid_ticket_types, auto_select_mode)
+        if matched_ticket:
+            selection_type = "fallback" if area_keyword_array else "mode-based"
+            debug.log(f"[TICKET SELECT] Selected ticket type ({selection_type}): '{matched_ticket['name']}'")
 
-            # Select based on auto_select_mode
-            matched_ticket = util.get_target_item_from_matched_list(
-                [t['select'] for t in valid_ticket_types],
-                auto_select_mode
-            )
-            # Find the ticket_info for the matched select
-            for ticket_info in valid_ticket_types:
-                if ticket_info['select'] == matched_ticket:
-                    matched_ticket = ticket_info
-                    break
-
-            if matched_ticket:
-                selection_type = "fallback" if area_keyword_array else "mode-based"
-                debug.log(f"[TICKET SELECT] Selected ticket type ({selection_type}): '{matched_ticket['name']}'")
-
-    # Use the matched ticket select
-    select_obj = matched_ticket['select'] if matched_ticket else None
-    form_select_count = len(valid_ticket_types)
-
-    # Get select ID for JavaScript operations
     select_id = matched_ticket['id'] if matched_ticket else None
-
-    # 檢查是否已經選擇了符合設定的票券數量
-    if select_id:
+    select_obj = None
+    if matched_ticket and not select_id:
+        # Rare fallback when <select> has no id attribute
         try:
-            # 使用 JavaScript 取得當前選中的值（使用正確的 select ID）
-            current_value = await tab.evaluate(f'''
-                (function() {{
-                    const select = document.getElementById('{select_id}');
-                    return select ? select.value : "0";
-                }})();
-            ''')
+            select_obj = await tab.query_selector('.mobile-select, select[id*="TicketForm_ticketPrice_"]')
+        except Exception:
+            select_obj = None
 
-            # 解析結果
-            current_value = util.parse_nodriver_result(current_value)
+    # Check if already set to an acceptable ticket count (from batch read, 0 extra CDP calls)
+    if matched_ticket:
+        current_value = matched_ticket.get('value', '0')
+        if current_value and current_value != "0" and current_value.isnumeric():
+            target_ticket_number = int(config_dict.get("ticket_number", 1))
+            current_ticket_number = int(current_value)
+            allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False)
+            is_expected_count = current_ticket_number == target_ticket_number
+            is_allowed_less_count = allow_less_tickets and 0 < current_ticket_number < target_ticket_number
+            if is_expected_count or is_allowed_less_count:
+                is_ticket_number_assigned = True
+                debug.log(f"Ticket number already set to: {current_value}")
 
-            if current_value and current_value != "0" and str(current_value).isnumeric():
-                target_ticket_number = int(config_dict.get("ticket_number", 1))
-                current_ticket_number = int(current_value)
-                allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False)
-                is_expected_count = current_ticket_number == target_ticket_number
-                is_allowed_less_count = allow_less_tickets and 0 < current_ticket_number < target_ticket_number
-                if is_expected_count or is_allowed_less_count:
-                    is_ticket_number_assigned = True
-                    debug.log(f"Ticket number already set to: {current_value}")
-        except Exception as exc:
-            debug.log(f"Failed to check current selected value: {exc}")
-
-    # 回傳結果：select_obj 和 select_id 用於後續操作
     return is_ticket_number_assigned, select_obj, select_id
 
 async def nodriver_tixcraft_ticket_main_agree(tab, config_dict):
     debug = util.create_debug_logger(config_dict)
 
     debug.log("Starting to check agreement checkbox")
+    is_finish_checkbox_click = False
 
     for i in range(3):
         is_finish_checkbox_click = await nodriver_check_checkbox_enhanced(tab, '#TicketForm_agree', config_dict)
         if is_finish_checkbox_click:
             debug.log("Agreement checkbox checked successfully")
             break
-        else:
-            debug.log(f"Failed to check agreement, retry {i+1}/3")
-            # The page is often still rendering on the first pass; space the
-            # retries so they do not all read the same unfinished DOM.
-            await tab.sleep(0.3)
+        debug.log(f"Failed to check agreement, retry {i+1}/3")
+        if i < 2:
+            # Stage 9: short pause-aware settle only between retries (never after last try)
+            if await asyncio_sleep_with_pause_check(0.1, config_dict):
+                break
 
     if not is_finish_checkbox_click:
         debug.log("Warning: Failed to check agreement checkbox")
@@ -2683,8 +2661,11 @@ async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, 
     allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False)
     ticket_state_key = f"ticket_assigned_{current_url}_{ticket_number}_{int(allow_less_tickets)}"
 
-    # Skip this iteration while a captcha submit is in flight (awaiting navigation).
-    if _state.get("captcha_submit_until", 0) > time.time():
+    # Skip this iteration while a captcha submit is in flight on this same URL.
+    if (
+        _state.get("captcha_submit_until", 0) > time.time()
+        and _state.get("captcha_submit_url", current_url) == current_url
+    ):
         debug.log("[TIXCRAFT OCR] Submit in progress, waiting for navigation")
         return
 
@@ -2705,13 +2686,8 @@ async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, 
             await nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Browser, domain_name)
         return
 
-    # Always check agreement checkbox in NoDriver mode
-    await nodriver_tixcraft_ticket_main_agree(tab, config_dict)
-
-    is_ticket_number_assigned = False
-
-    # PS: some events on tixcraft have multi <select>.
-    # Fix Issue #200/#201: Now returns select_id for correct element targeting
+    # Stage 6 before Stage 9: assign_ticket_number waits for the ticket form DOM,
+    # so checking #TicketForm_agree right after succeeds on the first try with 0ms delay.
     is_ticket_number_assigned, select_obj, select_id = await nodriver_tixcraft_assign_ticket_number(tab, config_dict)
 
     if not is_ticket_number_assigned:
@@ -2723,6 +2699,8 @@ async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, 
             select_id,
             allow_less_tickets=allow_less_tickets,
         )
+
+    await nodriver_tixcraft_ticket_main_agree(tab, config_dict)
 
     # Record state after successful setting
     if is_ticket_number_assigned:
@@ -2737,10 +2715,95 @@ async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, 
             # Wait based on auto_reload_page_interval setting
             interval = util.get_reload_interval(config_dict)
             if interval > 0:
-                await asyncio.sleep(interval)
+                if await asyncio_sleep_with_pause_check(interval, config_dict):
+                    return
             await tab.reload()
         except Exception as reload_exc:
             debug.log(f"[TICKET SELECT] Reload failed: {reload_exc}")
+
+async def _tixcraft_read_captcha_input_value(tab):
+    """Stage 7: return current #TicketForm_verifyCode text, or None if absent."""
+    try:
+        val = await tab.evaluate(f'''
+            (() => {{
+                const input = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)});
+                return input ? (input.value || '') : null;
+            }})()
+        ''')
+        return None if val is None else str(val).strip()
+    except Exception:
+        return None
+
+
+async def _tixcraft_set_captcha_input_value(tab, value):
+    """Stage 7: set #TicketForm_verifyCode via native input setter and verify."""
+    try:
+        ok = await tab.evaluate(f'''
+            (() => {{
+                {CONST_NATIVE_INPUT_SETTER_JS}
+                const input = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)});
+                if (!input || input.disabled) return false;
+                return setNativeInputValue(input, {json.dumps(str(value))});
+            }})()
+        ''')
+        return ok is True
+    except Exception:
+        return False
+
+
+async def _tixcraft_probe_captcha_canvas(tab, image_id=CONST_TIXCRAFT_CAPTCHA_IMAGE_ID):
+    """Stage 7: single non-blocking probe of the captcha <img> via <canvas>."""
+    try:
+        res = await tab.evaluate(f'''
+            (() => {{
+                const img = document.getElementById({json.dumps(image_id)});
+                if (!img) return {{ status: 'no_img' }};
+                const src = img.getAttribute('src') || '';
+                if (!src || src.indexOf('data:image/gif') === 0) {{
+                    return {{ status: 'loading', src: src }};
+                }}
+                if (!img.complete || img.naturalWidth <= 1 || img.naturalHeight <= 1) {{
+                    return {{ status: 'loading', src: src }};
+                }}
+                try {{
+                    const canvas = document.createElement('canvas');
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0);
+                    return {{ status: 'ok', dataUrl: canvas.toDataURL('image/png'), src: src }};
+                }} catch (e) {{
+                    return {{ status: 'tainted', error: String(e) }};
+                }}
+            }})()
+        ''')
+        return res if isinstance(res, dict) else {"status": "no_img"}
+    except Exception:
+        return {"status": "no_img"}
+
+
+async def _tixcraft_read_captcha_canvas(tab, image_id=CONST_TIXCRAFT_CAPTCHA_IMAGE_ID,
+                                        config_dict=None, timeout=3.0, prev_src=""):
+    """Stage 7: poll <canvas> at naturalWidth x naturalHeight until image is ready."""
+    debug = util.create_debug_logger(config_dict)
+    deadline = time.monotonic() + timeout
+    while True:
+        res = await _tixcraft_probe_captcha_canvas(tab, image_id=image_id)
+        status = res.get("status")
+        if status == "ok":
+            if not prev_src or res.get("src", "") != prev_src:
+                data_url = res.get("dataUrl") or ""
+                if "," in data_url:
+                    return base64.b64decode(data_url.split(",", 1)[1])
+                return None
+        elif status in ("no_img", "tainted"):
+            return None
+        if time.monotonic() >= deadline:
+            debug.log("[TIXCRAFT OCR] Timed out waiting for captcha image to load")
+            return None
+        if await asyncio_sleep_with_pause_check(0.05, config_dict):
+            return None
+
 
 async def nodriver_tixcraft_keyin_captcha_code(tab, answer="", auto_submit=False, config_dict=None):
     """輸入驗證碼到表單"""
@@ -2748,176 +2811,162 @@ async def nodriver_tixcraft_keyin_captcha_code(tab, answer="", auto_submit=False
     is_verifyCode_editing = False
     is_form_submitted = False
 
-    # 找到驗證碼輸入框
-    form_verifyCode = await tab.query_selector('#TicketForm_verifyCode')
+    # Stage 7: single JS probe for visibility and current value (avoids 3 round-trips)
+    try:
+        input_state = await tab.evaluate(f'''
+            (() => {{
+                const el = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)});
+                if (!el) return {{ exists: false, visible: false, value: '' }};
+                return {{
+                    exists: true,
+                    visible: !el.disabled && el.offsetParent !== null,
+                    value: el.value || '',
+                }};
+            }})()
+        ''')
+    except Exception:
+        input_state = None
 
-    if form_verifyCode:
-        is_visible = False
+    if not isinstance(input_state, dict) or not input_state.get("visible"):
+        return is_verifyCode_editing, is_form_submitted
+
+    inputed_value = str(input_state.get("value") or "")
+    form_verifyCode = await tab.query_selector(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)
+
+    is_text_clicked = False
+    if not inputed_value and not answer:
+        # 聚焦到輸入框等待手動輸入
         try:
-            # 檢查元素是否可見和可用
-            is_visible = await tab.evaluate('''
-                (function() {
-                    const element = document.querySelector('#TicketForm_verifyCode');
-                    return element && !element.disabled && element.offsetParent !== null;
-                })();
-            ''')
-        except Exception as exc:
-            pass
-
-        if is_visible:
-            # 取得當前輸入值
-            inputed_value = ""
+            if form_verifyCode:
+                await form_verifyCode.click()
+                is_text_clicked = True
+                is_verifyCode_editing = True
+        except Exception:
+            debug.log("[TIXCRAFT CAPTCHA] Failed to click captcha input, trying JavaScript")
             try:
-                inputed_value = await form_verifyCode.apply('function (element) { return element.value; }') or ""
-            except Exception as exc:
+                await tab.evaluate(
+                    f'(() => {{ const el = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)}); if (el) el.focus(); }})()'
+                )
+                is_verifyCode_editing = True
+            except Exception:
                 pass
 
-            is_text_clicked = False
-
-            if not inputed_value and not answer:
-                # 聚焦到輸入框等待手動輸入
-                try:
+    if answer:
+        debug.log("[TIXCRAFT CAPTCHA] Starting to fill in captcha...")
+        try:
+            if form_verifyCode:
+                if not is_text_clicked:
                     await form_verifyCode.click()
-                    is_text_clicked = True
-                    is_verifyCode_editing = True
-                except Exception as exc:
-                    debug.log("[TIXCRAFT CAPTCHA] Failed to click captcha input, trying JavaScript")
-                    try:
-                        await tab.evaluate('''
-                            document.getElementById("TicketForm_verifyCode").focus();
-                        ''')
-                        is_verifyCode_editing = True
-                    except Exception as exc:
-                        pass
+                if inputed_value:
+                    await _tixcraft_set_captcha_input_value(tab, "")
+                await form_verifyCode.send_keys(answer)
 
-            if answer:
-                debug.log("[TIXCRAFT CAPTCHA] Starting to fill in captcha...")
-                try:
-                    if not is_text_clicked:
-                        await form_verifyCode.click()
+            if auto_submit:
+                # Stage 7/9/10: atomically verify captcha value (with native setter
+                # fallback), ticket count (honoring allow_less_tickets), and agreement
+                # checkbox in one CDP round-trip before pressing Enter.
+                ticket_number = str(config_dict.get("ticket_number", 2)) if config_dict else "2"
+                allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False) if config_dict else False
+                form_ready = await tab.evaluate(f'''
+                    (() => {{
+                        {CONST_NATIVE_INPUT_SETTER_JS}
+                        const answer = {json.dumps(str(answer))};
+                        const verify = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)});
+                        if (verify && !verify.disabled && verify.value !== answer) {{
+                            setNativeInputValue(verify, answer);
+                        }}
 
-                    # 清空並輸入答案
-                    await form_verifyCode.apply('function (element) { element.value = ""; }')
-                    await form_verifyCode.send_keys(answer)
+                        const isTicketmaster = window.location.href.includes('ticketmaster');
+                        const targetStr = {json.dumps(ticket_number)};
+                        const target = parseInt(targetStr, 10);
+                        const allowLess = {json.dumps(bool(allow_less_tickets))};
+                        const selects = Array.from(document.querySelectorAll(
+                            '.mobile-select, select[id*="TicketForm_ticketPrice_"]'
+                        )).filter((s) => s && !s.disabled);
 
-                    if auto_submit:
-                        # 提交前確認票券數量是否已設定
-                        ticket_number = str(config_dict.get("ticket_number", 2)) if config_dict else "2"
-                        allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False) if config_dict else False
-                        # Issue #200/#201: some tixcraft events render multiple ticket
-                        # quantity selects; inspect every visible select, not just the first.
-                        ticket_number_ok = await tab.evaluate(f'''
-                            (function() {{
-                                if (window.location.href.includes('ticketmaster')) return true;
-                                const target = parseInt("{ticket_number}");
-                                const allowLess = {str(bool(allow_less_tickets)).lower()};
-                                const selects = Array.from(document.querySelectorAll(
-                                    '.mobile-select, select[id*="TicketForm_ticketPrice_"]'
-                                )).filter(s => s && !s.disabled);
-                                return selects.some(s => {{
-                                    if (s.value === "0" || s.value === "") return false;
-                                    const current = parseInt(s.value);
-                                    if (isNaN(current) || isNaN(target)) return false;
-                                    return allowLess ? (current > 0 && current <= target) : (current === target);
-                                }});
-                            }})();
-                        ''')
-                        ticket_number_ok = util.parse_nodriver_result(ticket_number_ok)
+                        const findMatched = () => selects.find((s) => {{
+                            if (s.value === '0' || s.value === '') return false;
+                            const current = parseInt(s.value, 10);
+                            if (isNaN(current) || isNaN(target)) return false;
+                            return allowLess ? (current > 0 && current <= target) : (current === target);
+                        }});
 
-                        if not ticket_number_ok and config_dict:
-                            debug.log("[TIXCRAFT CAPTCHA] Warning: Ticket number not set, resetting...")
-                            # Reset ticket number across all selects. Honor allow_less_tickets:
-                            # when disabled only set the exact target option; otherwise fall back
-                            # to the largest option within (0, target] (leave untouched if none,
-                            # so Issue #174 reload retry can take over).
-                            ticket_number_js = json.dumps(ticket_number)
-                            await tab.evaluate(f'''
-                                (function() {{
-                                    const target = parseInt("{ticket_number}");
-                                    const allowLess = {str(bool(allow_less_tickets)).lower()};
-                                    const selects = Array.from(document.querySelectorAll(
-                                        '.mobile-select, select[id*="TicketForm_ticketPrice_"]'
-                                    )).filter(s => s && !s.disabled);
-                                    const pick = (s) => {{
-                                        let opt = Array.from(s.options).find(o =>
-                                            o.value === {ticket_number_js} && !o.disabled);
-                                        if (!opt && allowLess) {{
-                                            const cands = Array.from(s.options).filter(o =>
-                                                !o.disabled && parseInt(o.value) > 0 && parseInt(o.value) <= target);
-                                            opt = cands.sort((a, b) => parseInt(b.value) - parseInt(a.value))[0];
-                                        }}
-                                        return opt;
-                                    }};
-                                    for (const s of selects) {{
-                                        const opt = pick(s);
-                                        if (opt) {{
-                                            s.value = opt.value;
-                                            s.dispatchEvent(new Event('change', {{bubbles: true}}));
-                                            break;
-                                        }}
-                                    }}
-                                }})();
-                            ''')
+                        let matched = isTicketmaster ? true : findMatched();
+                        if (!matched && !isTicketmaster) {{
+                            for (const s of selects) {{
+                                let opt = Array.from(s.options).find(
+                                    (o) => o.value === targetStr && !o.disabled
+                                );
+                                if (!opt && allowLess) {{
+                                    const cands = Array.from(s.options).filter((o) => {{
+                                        const v = parseInt(o.value, 10);
+                                        return !o.disabled && !isNaN(v) && v > 0 && v <= target;
+                                    }});
+                                    opt = cands.sort((a, b) => parseInt(b.value, 10) - parseInt(a.value, 10))[0];
+                                }}
+                                if (opt) {{
+                                    s.value = opt.value;
+                                    s.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                    break;
+                                }}
+                            }}
+                            matched = findMatched();
+                        }}
 
-                        # 勾選同意條款
-                        await nodriver_check_checkbox_enhanced(tab, '#TicketForm_agree')
+                        const agree = document.querySelector('#TicketForm_agree');
+                        if (agree && !agree.checked) {{
+                            agree.click();
+                            if (!agree.checked) {{
+                                agree.checked = true;
+                                agree.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            }}
+                        }}
 
-                        # 最終確認所有欄位都已填寫
-                        form_ready = await tab.evaluate(f'''
-                            (function() {{
-                                const verify = document.querySelector('#TicketForm_verifyCode');
-                                const agree = document.querySelector('#TicketForm_agree');
+                        const ticketOk = isTicketmaster ? true : !!matched;
+                        const verifyOk = !!(verify && verify.value.length === 4);
+                        const agreeOk = !!(agree && agree.checked);
+                        const ready = ticketOk && verifyOk && agreeOk;
+                        if (ready && verify && document.activeElement !== verify) {{
+                            verify.focus();
+                        }}
+                        return {{
+                            ticket: ticketOk,
+                            ticket_select: (!isTicketmaster && matched) ? (matched.id || matched.name || matched.className || '') : '',
+                            verify: verifyOk,
+                            agree: agreeOk,
+                            ready: ready,
+                        }};
+                    }})()
+                ''')
+                if isinstance(form_ready, dict) and form_ready.get('ready', False):
+                    # 提交表單 (按 Enter) - 使用完整的鍵盤事件
+                    await tab.send(cdp.input_.dispatch_key_event("keyDown", code="Enter", key="Enter", text="\r", windows_virtual_key_code=13))
+                    await tab.send(cdp.input_.dispatch_key_event("keyUp", code="Enter", key="Enter", text="\r", windows_virtual_key_code=13))
+                    is_verifyCode_editing = False
+                    is_form_submitted = True
+                    # Short submit-in-progress guard: stop the main loop from
+                    # re-clicking the captcha input while navigation is pending.
+                    _state["captcha_submit_until"] = time.time() + 1.5
+                    _state["captcha_submit_url"] = tab.target.url if hasattr(tab, "target") and tab.target else ""
+                else:
+                    got = form_ready if isinstance(form_ready, dict) else {}
+                    debug.log(
+                        f"[TIXCRAFT CAPTCHA] Form not ready - Ticket:{got.get('ticket')} "
+                        f"Select:{got.get('ticket_select')} Captcha:{got.get('verify')} Agreement:{got.get('agree')}"
+                    )
+            else:
+                # Stage 7: verify send_keys landed; fall back to native setter if needed
+                actual_value = await _tixcraft_read_captcha_input_value(tab)
+                if actual_value != answer:
+                    await _tixcraft_set_captcha_input_value(tab, answer)
+                # 選取輸入框內容並顯示提示
+                await tab.evaluate(
+                    f'(() => {{ const el = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)}); if (el) el.select(); }})()'
+                )
+                await nodriver_tixcraft_toast(tab, f"※ 按 Enter 如果答案是: {answer}")
 
-                                // Ticketmaster check-captcha page has no ticket selector
-                                // Ticket number is already set on previous page
-                                const isTicketmaster = window.location.href.includes('ticketmaster');
-                                const target = parseInt("{ticket_number}");
-                                const allowLess = {str(bool(allow_less_tickets)).lower()};
-                                const selects = Array.from(document.querySelectorAll(
-                                    '.mobile-select, select[id*="TicketForm_ticketPrice_"]'
-                                )).filter(s => s && !s.disabled);
-                                const matched = selects.find(s => {{
-                                    if (s.value === "0" || s.value === "") return false;
-                                    const current = parseInt(s.value);
-                                    if (isNaN(current) || isNaN(target)) return false;
-                                    return allowLess ? (current > 0 && current <= target) : (current === target);
-                                }});
-                                const ticketOk = isTicketmaster ? true : !!matched;
-
-                                return {{
-                                    ticket: ticketOk,
-                                    ticket_select: matched ? (matched.id || matched.name || matched.className || "") : "",
-                                    verify: verify && verify.value.length === 4,
-                                    agree: agree && agree.checked,
-                                    ready: ticketOk &&
-                                           (verify && verify.value.length === 4) &&
-                                           (agree && agree.checked)
-                                }};
-                            }})();
-                        ''')
-                        form_ready = util.parse_nodriver_result(form_ready)
-
-                        if form_ready.get('ready', False):
-                            # 提交表單 (按 Enter) - 使用完整的鍵盤事件
-                            await tab.send(cdp.input_.dispatch_key_event("keyDown", code="Enter", key="Enter", text="\r", windows_virtual_key_code=13))
-                            await tab.send(cdp.input_.dispatch_key_event("keyUp", code="Enter", key="Enter", text="\r", windows_virtual_key_code=13))
-                            is_verifyCode_editing = False
-                            is_form_submitted = True
-                            # Short submit-in-progress guard: stop the main loop from
-                            # re-clicking the captcha input while navigation is pending.
-                            _state["captcha_submit_until"] = time.time() + 1.5
-                        else:
-                            debug.log(f"[TIXCRAFT CAPTCHA] Form not ready - Ticket:{form_ready.get('ticket')} Select:{form_ready.get('ticket_select')} Captcha:{form_ready.get('verify')} Agreement:{form_ready.get('agree')}")
-                    else:
-                        # 選取輸入框內容並顯示提示
-                        await tab.evaluate('''
-                            document.getElementById("TicketForm_verifyCode").select();
-                        ''')
-                        # 顯示提示訊息
-                        await nodriver_tixcraft_toast(tab, f"※ 按 Enter 如果答案是: {answer}")
-
-                except Exception as exc:
-                    debug.log(f"[TIXCRAFT CAPTCHA] Failed to input captcha: {exc}")
+        except Exception as exc:
+            debug.log(f"[TIXCRAFT CAPTCHA] Failed to input captcha: {exc}")
 
     return is_verifyCode_editing, is_form_submitted
 
@@ -2925,14 +2974,14 @@ async def nodriver_tixcraft_toast(tab, message):
     """顯示提示訊息"""
     try:
         await tab.evaluate(f'''
-            (function() {{
+            (() => {{
                 const toast = document.querySelector('p.remark-word');
                 if (toast) {{
-                    toast.innerHTML = '{message}';
+                    toast.textContent = {json.dumps(str(message))};
                 }}
-            }})();
+            }})()
         ''')
-    except Exception as exc:
+    except Exception:
         pass
 
 async def nodriver_get_yii_captcha_hash(tab):
@@ -2940,9 +2989,9 @@ async def nodriver_get_yii_captcha_hash(tab):
     Returns hash1 (int) or 0 if not yet available (first page load)."""
     try:
         result = await tab.evaluate('''
-            (function() {
+            (() => {
                 if (typeof jQuery === "undefined") return 0;
-                var data = jQuery("body").data("yiiCaptcha/ticket/captcha");
+                const data = jQuery("body").data("yiiCaptcha/ticket/captcha");
                 return (data && data[0]) ? data[0] : 0;
             })()
         ''')
@@ -2952,87 +3001,65 @@ async def nodriver_get_yii_captcha_hash(tab):
 
 
 async def nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict=None):
-    """重新載入驗證碼（Yii2 jQuery refresh）並等待圖片更新。
-    Yii2 refresh 後自動將 hash 存入 body data，供 nodriver_get_yii_captcha_hash 讀取。"""
+    """Stage 7: trigger Yii2 captcha refresh and wait until the new image finishes loading."""
+    debug = util.create_debug_logger(config_dict)
     try:
-        result = await tab.evaluate('''
-            (async function() {
-                if (typeof jQuery === "undefined") return false;
-                var $img = jQuery("#TicketForm_verifyCode-image");
-                if (!$img.length || typeof $img.yiiCaptcha !== "function") return false;
-                var oldSrc = $img.attr("src") || "";
+        res = await tab.evaluate(f'''
+            (() => {{
+                if (typeof jQuery === "undefined") return {{ ok: false, prevSrc: "" }};
+                const $img = jQuery("#" + {json.dumps(CONST_TIXCRAFT_CAPTCHA_IMAGE_ID)});
+                if (!$img.length || typeof $img.yiiCaptcha !== "function") {{
+                    return {{ ok: false, prevSrc: "" }};
+                }}
+                const prevSrc = $img.attr("src") || "";
                 $img.yiiCaptcha("refresh");
-                // Wait up to 2s for src to change
-                for (var i = 0; i < 20; i++) {
-                    await new Promise(function(r) { setTimeout(r, 100); });
-                    if (($img.attr("src") || "") !== oldSrc) break;
-                }
-                return true;
-            })()
-        ''', await_promise=True)
-        return bool(result)
+                return {{ ok: true, prevSrc: prevSrc }};
+            }})()
+        ''')
+        if not isinstance(res, dict) or not res.get("ok"):
+            return False
+        prev_src = res.get("prevSrc", "")
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                return False
+            probe = await _tixcraft_probe_captcha_canvas(tab, image_id=CONST_TIXCRAFT_CAPTCHA_IMAGE_ID)
+            if probe.get("status") == "ok" and (not prev_src or probe.get("src", "") != prev_src):
+                return True
+        return True
     except Exception as exc:
-        debug = util.create_debug_logger(config_dict)
         debug.log(f"[TIXCRAFT OCR] reload_captcha failed: {exc}")
     return False
 
-async def nodriver_tixcraft_get_ocr_answer(tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name):
+async def nodriver_tixcraft_get_ocr_answer(tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name,
+                                           config_dict=None):
     """取得驗證碼圖片並進行 OCR 識別"""
-    debug = util.create_debug_logger(enabled=False)  # OCR: intentionally silent
+    debug = util.create_debug_logger(config_dict) if config_dict else util.create_debug_logger(enabled=False)
 
     ocr_answer = None
-    if not ocr is None:
+    if ocr is not None:
         img_base64 = None
 
         if ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_NON_BROWSER:
-            if not Captcha_Browser is None:
+            if Captcha_Browser is not None:
                 img_base64 = base64.b64decode(Captcha_Browser.request_captcha())
 
         if ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS:
-            image_id = 'TicketForm_verifyCode-image'
-            if 'indievox.com' in domain_name:
-                image_id = 'TicketForm_verifyCode-image'
-
             try:
-                # Stage 7: get captcha image via canvas
-                # async IIFE waits for image load to avoid reading stale image after reload
-                form_verifyCode_base64 = await tab.evaluate(f'''
-                    (async function() {{
-                        var img = document.getElementById('{image_id}');
-                        if(!img || !img.src) return null;
-
-                        if(img.naturalWidth === 0 || !img.complete) {{
-                            await new Promise(function(resolve) {{
-                                var timer = setTimeout(resolve, 3000);
-                                img.onload = function() {{ clearTimeout(timer); resolve(); }};
-                                img.onerror = function() {{ clearTimeout(timer); resolve(); }};
-                            }});
-                        }}
-
-                        if(img.naturalWidth === 0 || img.naturalHeight === 0) return null;
-
-                        var canvas = document.createElement('canvas');
-                        var context = canvas.getContext('2d');
-                        canvas.height = img.naturalHeight;
-                        canvas.width = img.naturalWidth;
-                        context.drawImage(img, 0, 0);
-                        return canvas.toDataURL();
-                    }})();
-                ''', await_promise=True)
-
-                if form_verifyCode_base64:
-                    img_base64 = base64.b64decode(form_verifyCode_base64.split(',')[1])
-
-                if img_base64 is None:
-                    if not Captcha_Browser is None:
-                        debug.log("[TIXCRAFT OCR] Failed to get image from canvas, using fallback: NonBrowser")
-                        img_base64 = base64.b64decode(Captcha_Browser.request_captcha())
-
+                # Stage 7: read lossless captcha PNG via <canvas> at natural dimensions
+                img_base64 = await _tixcraft_read_captcha_canvas(
+                    tab,
+                    image_id=CONST_TIXCRAFT_CAPTCHA_IMAGE_ID,
+                    config_dict=config_dict,
+                )
+                if img_base64 is None and Captcha_Browser is not None:
+                    debug.log("[TIXCRAFT OCR] Failed to get image from canvas, using fallback: NonBrowser")
+                    img_base64 = base64.b64decode(Captcha_Browser.request_captcha())
             except Exception as exc:
                 debug.log("[TIXCRAFT OCR] Canvas error:", str(exc))
 
         # OCR 識別
-        if not img_base64 is None:
+        if img_base64 is not None:
             try:
                 ocr_answer = ocr.classification(img_base64)
             except Exception as exc:
@@ -3050,14 +3077,14 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
     is_form_submitted = False
 
     is_input_box_exist = False
-    if not ocr is None:
+    if ocr is not None:
         try:
             # query_selector returns None when absent rather than raising, so
             # the flag must test the result: events with no image captcha
             # would otherwise burn the whole retry budget.
-            form_verifyCode = await tab.query_selector('#TicketForm_verifyCode')
+            form_verifyCode = await tab.query_selector(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)
             is_input_box_exist = form_verifyCode is not None
-        except Exception as exc:
+        except Exception:
             pass
     else:
         debug.log("[TIXCRAFT OCR] ddddocr component unavailable, you may be running on ARM")
@@ -3068,7 +3095,9 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
         debug.log("[TIXCRAFT OCR] ocr_captcha_image_source:", ocr_captcha_image_source)
 
         ocr_start_time = time.time()
-        ocr_answer = await nodriver_tixcraft_get_ocr_answer(tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name)
+        ocr_answer = await nodriver_tixcraft_get_ocr_answer(
+            tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name, config_dict=config_dict
+        )
         ocr_done_time = time.time()
         ocr_elapsed_time = ocr_done_time - ocr_start_time
         debug.log("[TIXCRAFT OCR] Processing time:", "{:.3f}".format(ocr_elapsed_time))
@@ -3078,13 +3107,13 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
                 # 頁面尚未準備好，重試
                 # PS: 通常發生在非同步腳本取得驗證碼圖片時
                 is_need_redo_ocr = True
-                await asyncio.sleep(0.1)
+                await asyncio_sleep_with_pause_check(0.05, config_dict)
             else:
                 await nodriver_tixcraft_keyin_captcha_code(tab, config_dict=config_dict)
         else:
             ocr_answer = ocr_answer.strip()
             debug.log("[TIXCRAFT OCR] Result:", ocr_answer)
-            if len(ocr_answer) == 4:
+            if len(ocr_answer) == 4 and ocr_answer.isalnum():
                 # Yii2 hash pre-validation (hash available after first reload, 0 on first load)
                 if away_from_keyboard_enable:
                     hash1 = await nodriver_get_yii_captcha_hash(tab)
@@ -3095,27 +3124,27 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
                                 ocr_answer = candidates[0]
                                 debug.log(f"[TIXCRAFT OCR] Hash edit1 corrected to: {ocr_answer}")
                             else:
-                                debug.log(f"[TIXCRAFT OCR] Hash mismatch, no edit1 solution, reloading")
+                                debug.log("[TIXCRAFT OCR] Hash mismatch, no edit1 solution, reloading")
                                 is_need_redo_ocr = True
-                                await nodriver_tixcraft_reload_captcha(tab, domain_name)
+                                await nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict)
                                 ocr_answer = None
                         else:
                             debug.log(f"[TIXCRAFT OCR] Hash verified ok: {ocr_answer}")
                 if ocr_answer is not None:
-                    who_care_var, is_form_submitted = await nodriver_tixcraft_keyin_captcha_code(tab, answer=ocr_answer, auto_submit=away_from_keyboard_enable, config_dict=config_dict)
+                    who_care_var, is_form_submitted = await nodriver_tixcraft_keyin_captcha_code(
+                        tab, answer=ocr_answer, auto_submit=away_from_keyboard_enable, config_dict=config_dict
+                    )
             else:
                 if not away_from_keyboard_enable:
                     await nodriver_tixcraft_keyin_captcha_code(tab, config_dict=config_dict)
                 else:
+                    # Stage 7: always request a fresh image on invalid length/chars
+                    # so repeated identical bad reads never stall; reload_captcha
+                    # already awaits the new image load (no extra blind sleep).
                     is_need_redo_ocr = True
-                    if previous_answer != ocr_answer:
-                        previous_answer = ocr_answer
-                        debug.log("[TIXCRAFT OCR] Reloading captcha")
-
-                        await nodriver_tixcraft_reload_captcha(tab, domain_name)
-
-                        if ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS:
-                            await asyncio.sleep(0.3)
+                    previous_answer = ocr_answer
+                    debug.log("[TIXCRAFT OCR] Invalid answer length/chars, reloading captcha")
+                    await nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict)
     else:
         debug.log("[TIXCRAFT OCR] Input box not found, exiting OCR...")
 
@@ -3221,6 +3250,7 @@ async def nodriver_tixcraft_submit_without_captcha(tab, config_dict):
         # Same guard the captcha path sets: keep the main loop from re-entering
         # this page while the POST is still navigating.
         _state["captcha_submit_until"] = time.time() + 1.5
+        _state["captcha_submit_url"] = tab.target.url if hasattr(tab, "target") and tab.target else ""
     else:
         debug.log("[TIXCRAFT] No captcha on this page and no submit button found")
     return bool(clicked)
@@ -3288,17 +3318,18 @@ async def nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Brows
                     break
 
                 if fail_count >= 3:
-                    debug.log("[TIXCRAFT OCR] 3 consecutive failures reached")
+                    debug.log("[TIXCRAFT OCR] 3 consecutive failures reached, dismissing alert and reloading captcha")
 
                     # Try to dismiss any existing alert before continuing
                     try:
                         await tab.send(cdp.page.handle_java_script_dialog(accept=True))
                         debug.log("[TIXCRAFT OCR] Dismissed existing alert")
-                    except:
+                    except Exception:
                         pass
 
-                    # Wait for potential auto-refresh
-                    await asyncio.sleep(2.5)
+                    # Stage 7: actively refresh and wait for new image load instead of
+                    # a blind 2.5s sleep.
+                    await nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict)
                     fail_count = 0  # Reset consecutive counter after handling
 
             # 檢查是否還在同一頁面
@@ -3417,26 +3448,16 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
 
         debug.log(f"[GLOBAL ALERT] Alert detected: '{event.message}'")
 
-        # Track captcha error alerts for retry logic
-        is_captcha_error = False
-        captcha_error_keywords = [
-            'verification code',
-            'incorrect',
-            'try again',
-            'captcha',
-            'wrong code'
-        ]
-        alert_message_lower = event.message.lower()
-        for keyword in captcha_error_keywords:
-            if keyword in alert_message_lower:
-                is_captcha_error = True
-                break
+        # Track captcha error alerts for retry logic (EN/ZH/JA)
+        alert_message_lower = (event.message or "").lower()
+        is_captcha_error = any(kw in alert_message_lower for kw in CONST_TIXCRAFT_CAPTCHA_ERROR_KEYWORDS)
 
         if is_captcha_error:
             _state["captcha_alert_detected"] = True
             # Wrong answer submitted: clear the submit guard so retry is immediate.
             _state["captcha_submit_until"] = 0
-            debug.log(f"[GLOBAL ALERT] Captcha error detected, flagging for retry")
+            _state["captcha_submit_url"] = ""
+            debug.log("[GLOBAL ALERT] Captcha error detected, flagging for immediate retry")
 
         # Issue #188: Detect sold out alerts to add cooldown delay
         sold_out_keywords = ['售完', '已售完', '選購一空', 'sold out', 'no tickets']
@@ -3458,7 +3479,7 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
                     debug.log("[GLOBAL ALERT] Dialog already dismissed")
                     break  # No need to retry
                 if attempt < 2:
-                    await asyncio.sleep(0.1)  # Small delay before retry
+                    await asyncio.sleep(0.05)  # Small delay before retry
                 else:
                     debug.log(f"[GLOBAL ALERT] Failed to dismiss alert: {dismiss_exc}")
 
@@ -3484,6 +3505,7 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
             "alert_handler_registered": False,
             "captcha_alert_detected": False,
             "captcha_submit_until": 0,
+            "captcha_submit_url": "",
             "ocr_completed_url": "",
             "last_homepage_redirect_time": 0,
             "sold_out_cooldown_until": 0,
@@ -3597,7 +3619,7 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
                 if _state["area_retry_count"] >= (60 * 15):
                     # Cool-down
                     _state["area_retry_count"] = 0
-                    await asyncio.sleep(5)
+                    await asyncio_sleep_with_pause_check(5, config_dict)
             else:
                 # T013+T017: Ticketmaster area + ticket number (phase-based state machine)
                 # Ticketmaster uses AJAX on same URL: area selection -> ticketPriceList loads -> set ticket number

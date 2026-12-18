@@ -11,7 +11,13 @@ from urllib.parse import quote, unquote
 from zendriver import cdp
 
 import util
-from nodriver_common import check_and_handle_pause, play_sound_while_ordering, sleep_with_pause_check
+from nodriver_common import (
+    asyncio_sleep_with_pause_check,
+    check_and_handle_pause,
+    nodriver_wait_for_js_condition,
+    play_sound_while_ordering,
+    sleep_with_pause_check,
+)
 from nodriver_common import send_discord_notification, send_telegram_notification
 from nodriver_common import CONST_FROM_TOP_TO_BOTTOM
 
@@ -199,13 +205,14 @@ def _fansigo_checkout_js() -> str:
 async def _fansigo_wait_for_any_text(tab, texts, timeout=5) -> bool:
     """True once any of the texts is on the page, False after the timeout."""
     script = _fansigo_text_check_js(texts)
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while True:
         if await tab.evaluate(script) is True:
             return True
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return False
-        await asyncio.sleep(0.2)
+        if await asyncio_sleep_with_pause_check(0.05):
+            return False
 
 def is_fansigo_url(url: str) -> bool:
     """Check if URL is a FANSI GO URL"""
@@ -863,7 +870,13 @@ async def nodriver_fansigo_area_auto_select(tab, url, config_dict) -> int:
                     if (items[%d]) { items[%d].click(); }
                 })()
             ''' % (section_index, section_index))
-            await asyncio.sleep(0.3)
+            # Stage 5: poll until quantity buttons render inside selected section instead of 0.3s dead wait
+            await nodriver_wait_for_js_condition(tab, '''
+                (function() {
+                    var section = document.querySelectorAll('li.list-none')[%d];
+                    return !!(section && section.querySelectorAll('button').length >= 2);
+                })()
+            ''' % section_index, config_dict, timeout=0.5, interval=0.05)
             return section_index
         except Exception as e:
             debug.log(f"[FANSIGO] Error clicking section: {e}")
@@ -1254,7 +1267,8 @@ async def nodriver_fansigo_main(tab, url, config_dict):
     if page_type == "show":
         # If quantity already set for this URL, skip to checkout only
         if _state.get("qty_set_url") == url:
-            await asyncio.sleep(0.3)
+            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+                return tab
             await nodriver_fansigo_click_checkout(tab, config_dict)
             return tab
 
@@ -1268,8 +1282,7 @@ async def nodriver_fansigo_main(tab, url, config_dict):
         section_index = await nodriver_fansigo_area_auto_select(tab, url, config_dict)
 
         if section_index >= 0:
-            # Set ticket quantity for the selected section
-            await asyncio.sleep(0.3)
+            # Set ticket quantity immediately (area_auto_select already confirmed buttons ready)
             _state.pop("qty_unit_too_large", None)
             qty_set = await nodriver_fansigo_assign_ticket_number(tab, config_dict, section_index)
             if _state.pop("qty_unit_too_large", None):
@@ -1281,8 +1294,18 @@ async def nodriver_fansigo_main(tab, url, config_dict):
                 _state["qty_set_url"] = url
                 if config_dict.get("advanced", {}).get("play_sound", {}).get("ticket", True):
                     play_sound_while_ordering(config_dict)
-                # Click checkout
-                await asyncio.sleep(0.3)
+                # Poll briefly until checkout button is enabled instead of 0.3s dead wait
+                await nodriver_wait_for_js_condition(tab, '''
+                    (() => {
+                        const texts = %s;
+                        const buttons = document.querySelectorAll('button');
+                        for (let i = 0; i < buttons.length; i++) {
+                            const t = (buttons[i].textContent || '').trim().toLowerCase();
+                            if (!buttons[i].disabled && texts.some(k => t.includes(k))) return true;
+                        }
+                        return false;
+                    })()
+                ''' % _fansigo_lower_json(CONST_FANSIGO_CHECKOUT_TEXTS), config_dict, timeout=0.5, interval=0.05)
                 await nodriver_fansigo_click_checkout(tab, config_dict)
         else:
             await _fansigo_reload_show_page(tab, config_dict, debug)
