@@ -1140,9 +1140,14 @@
         <div class="row mb-3">
           <label class="col-sm-2 col-form-label">執行狀態</label>
           <div class="col-sm-10 col-lg-8 col-xl-6">
-            <span id="maxbot_status"></span>
-            <button class="btn btn-primary" id="pause_btn">暫停搶票</button>
-            <button class="btn btn-primary" id="resume_btn">繼續搶票</button>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <select class="form-select form-select-sm w-auto" id="runtime_target_instance" aria-label="執行狀態控制對象" onchange="on_runtime_instance_change()">
+                <option value="__all__">全部存活實例</option>
+              </select>
+              <span id="maxbot_status"></span>
+              <button class="btn btn-primary" id="pause_btn">暫停搶票</button>
+              <button class="btn btn-primary" id="resume_btn">繼續搶票</button>
+            </div>
           </div>
         </div>
 
@@ -1168,7 +1173,7 @@
         <div class="row mb-3">
           <label for="last_url" class="col-sm-2 col-form-label">執行網址</label>
           <div class="col-sm-10 col-lg-8 col-xl-6">
-            <p class="form-control-plaintext" id="last_url"></p>
+            <p class="form-control-plaintext" id="last_url" style="white-space: pre-line;"></p>
           </div>
         </div>
 
@@ -1338,6 +1343,6 @@
 </div>
 
   <script src="help-content.js?v=2026120513"></script>
-  <script src="settings.js?v=2026120513"></script>
+  <script src="settings.js?v=2026121801"></script>
 </body>
 </html>

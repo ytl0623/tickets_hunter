@@ -120,6 +120,14 @@ def create_universal_ocr(config_dict):
 
 CONST_TIXCRAFT_TM_MODEL_PATH = "assets/model/tixcraft_tm"
 CONST_DEFAULT_UNIVERSAL_PATH = "assets/model/universal"
+# Classic UTK sites (kham / ticket / udn) share the same 90x25 4-char
+# uppercase+digit captcha generator as UTK RWD: on 60 live kham samples, the
+# ddddocr builtin model reads 59/60 (98.3%) vs 49/60 (81.7%) for universal.
+CONST_UTK_BUILTIN_OCR_DOMAINS = (
+    "kham.com.tw",
+    "ticket.com.tw",
+    "tickets.udnfunlife.com",
+)
 # UTK RWD ticketing sites (中職 teams + basketball teams on the same system),
 # keyed by host. Defined here rather than in platforms/kham.py, which imports it,
 # because the OCR pick below needs the hosts and nodriver_common must not import
@@ -151,7 +159,7 @@ def create_ocr_for_platform(config_dict):
     1. use_universal=False -> None (ddddocr fallback in caller)
     2. User custom path (not the default) -> use user's path
     3. tixcraft / ticketmaster / indievox homepage -> try tixcraft_tm model
-    4. UTK RWD homepage (CPBL / basketball teams) -> ddddocr builtin model
+    4. UTK family homepage (kham / ticket / udn / UTK RWD) -> ddddocr builtin model
     5. Fallback -> universal model
     """
     ocr_cfg = config_dict.get("ocr_captcha", {})
@@ -177,7 +185,12 @@ def create_ocr_for_platform(config_dict):
             debug.log(f"[OCR] Auto-selected tixcraft_tm model for {homepage}")
             return ocr
 
-    if _url_hostname(homepage) in CONST_UTK_RWD_TENANTS:
+    host = _url_hostname(homepage)
+    is_utk_builtin = (
+        host in CONST_UTK_RWD_TENANTS
+        or any(host == d or host.endswith("." + d) for d in CONST_UTK_BUILTIN_OCR_DOMAINS)
+    )
+    if is_utk_builtin:
         try:
             ocr = ddddocr.DdddOcr(show_ad=False)
             debug = util.create_debug_logger(config_dict)

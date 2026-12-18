@@ -706,6 +706,7 @@ function renderRuntimeTabTranslations() {
             restoreNodeValue('runtime-label-2', runtimeRows[2].querySelector('label.col-sm-2'), 'textContent');
         }
     }
+    applyOrRestore('#runtime_target_instance', 'aria-label', 'Runtime control target instance');
     applyOrRestore('#pause_btn', 'textContent', 'Pause');
     applyOrRestore('#resume_btn', 'textContent', 'Resume');
     setRowLabelForField('idle_keyword', fieldLabel('System time - <span class="text-danger">Pause</span> keywords', 'idle_keyword'));
@@ -799,8 +800,12 @@ function applyLanguage(language) {
         language_selector.value = currentLanguage;
     }
     renderStaticTranslations();
-    // Warning badges are dynamic; re-render them in the new language.
+    // Warning badges and instance dropdowns are dynamic; re-render them in the new language.
     if (typeof update_multi_open_warnings === 'function') update_multi_open_warnings(last_profile_details);
+    if (typeof refresh_runtime_instance_options === 'function') refresh_runtime_instance_options(last_instances_rows);
+    if (typeof refresh_question_instance_options === 'function') refresh_question_instance_options(last_instances_rows);
+    if (typeof render_instances === 'function' && last_instances_rows.length) render_instances(last_instances_rows);
+    if (typeof maxbot_status_api === 'function') maxbot_status_api();
     updateThemeStatus(document.documentElement.getAttribute('data-bs-theme') || 'light');
 
     if (currentHelpField) {
@@ -826,6 +831,11 @@ function uiText(key, extra = '') {
         'invalid_reload_range_upper': { 'zh-TW': '提示: 區間刷新的上限秒數必須大於自動刷新頁面間隔（區間下限）。', en: 'The interval range maximum must be greater than the auto reload interval (the minimum).' },
         'status_paused': { 'zh-TW': '已暫停', en: 'Paused' },
         'status_running': { 'zh-TW': '已啟動', en: 'Running' },
+        'status_paused_count': { 'zh-TW': `已暫停 (${extra})`, en: `Paused (${extra})` },
+        'status_running_count': { 'zh-TW': `已啟動 (${extra})`, en: `Running (${extra})` },
+        'status_partial': { 'zh-TW': `部分運行 (${extra})`, en: `Partially running (${extra})` },
+        'status_no_alive': { 'zh-TW': '無存活實例', en: 'No alive instances' },
+        'runtime_target_all': { 'zh-TW': '全部存活實例', en: 'All alive instances' },
         'discord_empty': { 'zh-TW': '請先輸入 Discord Webhook URL。', en: 'Please enter the Discord webhook URL first.' },
         'telegram_empty': { 'zh-TW': '請先輸入 Telegram Bot Token 與 Chat ID。', en: 'Please enter both the Telegram bot token and chat ID first.' },
         'test_failed': { 'zh-TW': `測試失敗：${extra}`, en: `Test failed: ${extra}` },
@@ -1736,40 +1746,50 @@ function maxbot_save_api(callback)
 
 function maxbot_pause_api()
 {
-    let api_url = "/pause" + profile_query();
-    if(settings) {
-        $.get( api_url, function() {
-            //alert( "success" );
-        })
-        .done(function(data) {
-            //alert( "second success" );
-        })
-        .fail(function() {
-            //alert( "error" );
-        })
-        .always(function() {
-            //alert( "finished" );
+    if (instances_api_available && runtime_target_instance === RUNTIME_TARGET_ALL) {
+        $.get('/instances').done(function(data) {
+            const rows = (data && data.instances) ? data.instances : [];
+            const reqs = rows
+                .filter(function(it) { return it.alive && !it.paused; })
+                .map(function(it) { return $.get('/pause' + instance_query(it.id)); });
+            $.when.apply($, reqs).always(function() {
+                maxbot_status_api();
+                instances_dashboard_api();
+            });
         });
+        return;
     }
+    const target_query = instances_api_available
+        ? instance_query(runtime_target_instance)
+        : profile_query();
+    $.get("/pause" + target_query).always(function() {
+        maxbot_status_api();
+        instances_dashboard_api();
+    });
 }
 
 function maxbot_resume_api()
 {
-    let api_url = "/resume" + profile_query();
-    if(settings) {
-        $.get( api_url, function() {
-            //alert( "success" );
-        })
-        .done(function(data) {
-            //alert( "second success" );
-        })
-        .fail(function() {
-            //alert( "error" );
-        })
-        .always(function() {
-            //alert( "finished" );
+    if (instances_api_available && runtime_target_instance === RUNTIME_TARGET_ALL) {
+        $.get('/instances').done(function(data) {
+            const rows = (data && data.instances) ? data.instances : [];
+            const reqs = rows
+                .filter(function(it) { return it.alive && it.paused; })
+                .map(function(it) { return $.get('/resume' + instance_query(it.id)); });
+            $.when.apply($, reqs).always(function() {
+                maxbot_status_api();
+                instances_dashboard_api();
+            });
         });
+        return;
     }
+    const target_query = instances_api_available
+        ? instance_query(runtime_target_instance)
+        : profile_query();
+    $.get("/resume" + target_query).always(function() {
+        maxbot_status_api();
+        instances_dashboard_api();
+    });
 }
 function maxbot_save()
 {
@@ -1913,35 +1933,166 @@ function check_unsaved_fields()
     }
 }
 
+const RUNTIME_TARGET_ALL = '__all__';
+// '__all__' = all alive instances; otherwise a specific instance id (e.g. 'default', 'default-2').
+let runtime_target_instance = RUNTIME_TARGET_ALL;
+let instances_api_available = true;
+let last_instances_rows = [];
+
+function on_runtime_instance_change() {
+    const sel = document.getElementById('runtime_target_instance');
+    runtime_target_instance = sel ? sel.value : RUNTIME_TARGET_ALL;
+    maxbot_status_api();
+}
+
+function format_instance_option_label(it) {
+    if (!it.alive) {
+        return it.id + ' (' + uiText('instance_offline') + ')';
+    }
+    if (it.busy_sec > 0) {
+        return it.id + ' (' + uiText('instance_busy', it.busy_sec) + ')';
+    }
+    return it.id;
+}
+
+// Keep the runtime instance picker synced with /instances without rebuilding
+// unchanged options (rebuilding while open closes the native dropdown).
+function refresh_runtime_instance_options(rows) {
+    const sel = document.getElementById('runtime_target_instance');
+    if (!sel) return;
+    const list = rows || [];
+    const ids = list.map(function(it) { return it.id; });
+    if (runtime_target_instance !== RUNTIME_TARGET_ALL && ids.indexOf(runtime_target_instance) < 0) {
+        // Selected instance vanished -> fall back to all alive instances.
+        runtime_target_instance = RUNTIME_TARGET_ALL;
+    }
+
+    const desired = [{ value: RUNTIME_TARGET_ALL, text: uiText('runtime_target_all') }];
+    list.forEach(function(it) {
+        desired.push({ value: it.id, text: format_instance_option_label(it) });
+    });
+
+    let unchanged = sel.options.length === desired.length;
+    if (unchanged) {
+        for (let i = 0; i < desired.length; i++) {
+            if (sel.options[i].value !== desired[i].value || sel.options[i].textContent !== desired[i].text) {
+                unchanged = false;
+                break;
+            }
+        }
+    }
+    if (!unchanged) {
+        sel.innerHTML = '';
+        desired.forEach(function(item) {
+            const opt = document.createElement('option');
+            opt.value = item.value;
+            opt.textContent = item.text;
+            sel.appendChild(opt);
+        });
+    }
+    if (sel.value !== runtime_target_instance) {
+        sel.value = runtime_target_instance;
+    }
+}
+
+function render_single_runtime_status(is_running, last_url) {
+    let status_text = uiText('status_paused');
+    let status_class = "badge text-bg-danger";
+    if (is_running) {
+        status_text = uiText('status_running');
+        status_class = "badge text-bg-success";
+        $("#pause_btn").removeClass("disappear");
+        $("#resume_btn").addClass("disappear");
+    } else {
+        $("#pause_btn").addClass("disappear");
+        $("#resume_btn").removeClass("disappear");
+    }
+    $("#last_url").text(last_url || '');
+    $("#maxbot_status").text(status_text).prop("class", status_class);
+}
+
+function render_runtime_status_from_instances(rows) {
+    const alive = (rows || []).filter(function(it) { return it.alive; });
+    if (alive.length === 0) {
+        $("#pause_btn").addClass("disappear");
+        $("#resume_btn").addClass("disappear");
+        $("#last_url").text('');
+        $("#maxbot_status").text(uiText('status_no_alive')).prop("class", "badge text-bg-secondary");
+        return;
+    }
+
+    const paused_list = alive.filter(function(it) { return it.paused; });
+    const running_list = alive.filter(function(it) { return !it.paused; });
+
+    let status_text;
+    let status_class;
+    if (paused_list.length === 0) {
+        status_text = alive.length > 1
+            ? uiText('status_running_count', alive.length)
+            : uiText('status_running');
+        status_class = "badge text-bg-success";
+        $("#pause_btn").removeClass("disappear");
+        $("#resume_btn").addClass("disappear");
+    } else if (running_list.length === 0) {
+        status_text = alive.length > 1
+            ? uiText('status_paused_count', alive.length)
+            : uiText('status_paused');
+        status_class = "badge text-bg-danger";
+        $("#pause_btn").addClass("disappear");
+        $("#resume_btn").removeClass("disappear");
+    } else {
+        status_text = uiText('status_partial', running_list.length + '/' + alive.length);
+        status_class = "badge text-bg-warning";
+        $("#pause_btn").removeClass("disappear");
+        $("#resume_btn").removeClass("disappear");
+    }
+
+    if (alive.length === 1) {
+        $("#last_url").text(alive[0].last_url || '');
+    } else {
+        const url_lines = alive
+            .filter(function(it) { return it.last_url; })
+            .map(function(it) { return it.id + ': ' + it.last_url; });
+        $("#last_url").text(url_lines.join('\n'));
+    }
+    $("#maxbot_status").text(status_text).prop("class", status_class);
+}
+
+function fetch_single_instance_status(target_id, target_query) {
+    $.get("/status" + target_query)
+    .done(function(data) {
+        const expected = instances_api_available ? runtime_target_instance : '';
+        if (expected !== target_id) return;
+        render_single_runtime_status(Boolean(data.status), data.last_url);
+    });
+}
+
 function maxbot_status_api()
 {
-    // Status / pause / resume all follow the currently selected profile tab
-    let api_url = "/status" + profile_query();
-    $.get( api_url, function() {
-        //alert( "success" );
-    })
-    .done(function(data) {
-        //alert( "second success" );
-        let status_text = uiText('status_paused');
-        let status_class = "badge text-bg-danger";
-        if(data.status) {
-            status_text=uiText('status_running');
-            status_class = "badge text-bg-success";
-            $("#pause_btn").removeClass("disappear");
-            $("#resume_btn").addClass("disappear");
-        } else {
-            $("#pause_btn").addClass("disappear");
-            $("#resume_btn").removeClass("disappear");
-        }
-        $("#last_url").text(data.last_url);
-        $("#maxbot_status").html(status_text).prop( "class", status_class);
-    })
-    .fail(function() {
-        //alert( "error" );
-    })
-    .always(function() {
-        //alert( "finished" );
-    });
+    if (instances_api_available && runtime_target_instance === RUNTIME_TARGET_ALL) {
+        $.get('/instances')
+        .done(function(data) {
+            const rows = (data && data.instances) ? data.instances : [];
+            last_instances_rows = rows;
+            refresh_runtime_instance_options(rows);
+            if (runtime_target_instance === RUNTIME_TARGET_ALL) {
+                render_runtime_status_from_instances(rows);
+            }
+        })
+        .fail(function() {
+            // Older backend without /instances: hide picker and fall back to active profile tab.
+            instances_api_available = false;
+            $('#runtime_target_instance').addClass('d-none');
+            $('#instances_panel').addClass('d-none');
+            fetch_single_instance_status('', profile_query());
+        });
+        return;
+    }
+    const target_id = instances_api_available ? runtime_target_instance : '';
+    const target_query = instances_api_available
+        ? instance_query(runtime_target_instance)
+        : profile_query();
+    fetch_single_instance_status(target_id, target_query);
 }
 
 function maxbot_version_api()
@@ -2022,27 +2173,45 @@ function render_instances(rows) {
 
 function instances_dashboard_api() {
     $.get('/instances').done(function(data) {
+        instances_api_available = true;
+        $('#runtime_target_instance').removeClass('d-none');
         const rows = (data && data.instances) ? data.instances : [];
+        last_instances_rows = rows;
         render_instances(rows);
+        refresh_runtime_instance_options(rows);
         refresh_question_instance_options(rows);
+        if (runtime_target_instance === RUNTIME_TARGET_ALL) {
+            render_runtime_status_from_instances(rows);
+        }
     }).fail(function() {
         // Older backend without /instances: hide the panel, keep single-instance UI.
+        instances_api_available = false;
         $('#instances_panel').addClass('d-none');
+        $('#runtime_target_instance').addClass('d-none');
     });
 }
 
 function instance_pause(id) {
-    $.get('/pause' + instance_query(id)).always(instances_dashboard_api);
+    $.get('/pause' + instance_query(id)).always(function() {
+        instances_dashboard_api();
+        maxbot_status_api();
+    });
 }
 
 function instance_resume(id) {
-    $.get('/resume' + instance_query(id)).always(instances_dashboard_api);
+    $.get('/resume' + instance_query(id)).always(function() {
+        instances_dashboard_api();
+        maxbot_status_api();
+    });
 }
 
 function instance_stop(id) {
     // Irreversible (closes the browser, ends the process) -> require confirmation.
     if (!window.confirm(uiText('stop_confirm', id))) return;
-    $.get('/stop' + instance_query(id)).always(instances_dashboard_api);
+    $.get('/stop' + instance_query(id)).always(function() {
+        instances_dashboard_api();
+        maxbot_status_api();
+    });
 }
 
 function pause_all_instances() {
@@ -2050,9 +2219,13 @@ function pause_all_instances() {
     // non-paused instance individually (no global pause file).
     $.get('/instances').done(function(data) {
         const rows = (data && data.instances) ? data.instances : [];
-        rows.filter(function(it){ return it.alive && !it.paused; })
-            .forEach(function(it){ $.get('/pause' + instance_query(it.id)); });
-        setTimeout(instances_dashboard_api, 300);
+        const reqs = rows
+            .filter(function(it){ return it.alive && !it.paused; })
+            .map(function(it){ return $.get('/pause' + instance_query(it.id)); });
+        $.when.apply($, reqs).always(function() {
+            instances_dashboard_api();
+            maxbot_status_api();
+        });
     });
 }
 
