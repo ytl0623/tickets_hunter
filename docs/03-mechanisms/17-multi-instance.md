@@ -167,7 +167,7 @@ src/（或 EXE 目錄，= util.get_app_root()）
 
 ### 孤兒清理
 
-`clean_tmp_file()`（settings 啟動時）清除 `instances/` 下「無對應 profile json」的目錄。語意：刪 profile 當下**不**刪 `instances/<id>/`（避免執行中實例因暫停檔消失而意外恢復）；settings 重啟才清。用自訂 `--instance` 名稱（無對應 profile）的 CLI 實例若在 settings 重啟時未執行，其狀態目錄會被當孤兒清掉——CLI 使用者應讓 instance 名與 profile 檔名一致。
+`cleanup_orphan_instance_dir()`（實例正常結束時，包含按「停止」或關閉瀏覽器）會自動清除自身沒有對應 profile json 的 `instances/<id>/` 目錄（例如重複 RUN 產生的 `default-2`，或執行期間已刪除設定檔的實例），讓儀表板在下一次輪詢就移除該列。`clean_tmp_file()`（settings 啟動時）保留作為備援，清除異常中止而殘留的孤兒目錄。語意：刪 profile 當下仍**不**刪 `instances/<id>/`（避免執行中實例因暫停檔消失而意外恢復）；等實例結束或 settings 重啟才清。用自訂 `--instance` 名稱（無對應 profile）的 CLI 實例若在 settings 重啟時未執行，其狀態目錄也會被當孤兒清掉——CLI 使用者應讓 instance 名與 profile 檔名一致。
 
 ---
 

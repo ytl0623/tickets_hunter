@@ -9,6 +9,7 @@ import os
 import pathlib
 import platform
 import random
+import shutil
 import ssl
 import subprocess
 import sys
@@ -676,6 +677,36 @@ async def heartbeat_writer(filepath, loop_state):
         await asyncio.sleep(CONST_HEARTBEAT_INTERVAL_SEC)
 
 
+def cleanup_orphan_instance_dir(config_dict=None):
+    # Remove instances/<id>/ on clean shutdown when no matching profile json exists
+    # (e.g. numbered dup-RUN instances like default-2 or deleted profiles).
+    instance_id = util.get_instance_id()
+    if not instance_id or instance_id == util.CONST_DEFAULT_INSTANCE_ID:
+        return
+    if not settings.is_valid_profile_name(instance_id):
+        return
+    if os.path.exists(settings.get_profile_filepath(instance_id)):
+        return
+
+    instance_dir = os.path.join(util.get_app_root(), "instances", instance_id)
+    if not os.path.isdir(instance_dir):
+        return
+
+    debug = util.create_debug_logger(config_dict)
+    for attempt in range(3):
+        try:
+            shutil.rmtree(instance_dir)
+            debug.log(f"[CLEANUP] Removed orphan instance dir: {instance_id}")
+            return
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            if attempt < 2:
+                time.sleep(0.05)
+            else:
+                debug.log(f"[CLEANUP] Failed to remove orphan instance dir {instance_id}: {exc}")
+
+
 async def reload_config(config_dict, last_mtime, config_filepath):
     # Watch the config file this instance was actually launched with
     # (passing --input must not be overridden by edits to settings.json).
@@ -889,6 +920,10 @@ async def main(args):
             # Stop the writer first, or it recreates the heartbeat file removed below.
             heartbeat_task.cancel()
             try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            try:
                 await driver.stop()
                 driver = None
             except Exception as e:
@@ -897,6 +932,7 @@ async def main(args):
             # shows offline on the next poll (no 30s heartbeat timeout wait).
             util.force_remove_file(util.get_instance_state_path(CONST_MAXBOT_INT28_QUIT_FILE))
             util.force_remove_file(util.get_instance_state_path(heartbeat_filename))
+            cleanup_orphan_instance_dir(config_dict)
             break
 
         if url is None:
