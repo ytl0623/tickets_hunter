@@ -278,18 +278,78 @@ CONST_KHAM_VISIBLE_DIALOG_TEXT_JS = '''
 '''
 
 # Stage 5: read #PRICE dropdown state on direct UTK0202 pages (without
-# PERFORMANCE_PRICE_AREA_ID in URL, e.g. goods or single-zone kham events).
+# PERFORMANCE_PRICE_AREA_ID in URL, e.g. goods, single-zone kham, or ticket.com.tw).
 CONST_KHAM_PRICE_DROPDOWN_JS = '''
 (() => {
-    const sel = document.querySelector('select#PRICE');
+    const sel = document.querySelector('select#PRICE')
+        || document.querySelector('select[id$="_PRICE"]');
     if (!sel) return null;
+    const onchangeAttr = sel.getAttribute('onchange') || '';
+    const nonPriceEl = document.querySelector('[id$="_nonPriceType"]');
+    const hasQtyInputs = document.querySelectorAll(
+        '#tablePriceTypeList input[type="text"], div.qty-select input[type="text"]'
+    ).length > 0;
     return {
+        id: sel.id || '',
         value: sel.value || '',
+        usesPostBack: onchangeAttr.includes('__doPostBack'),
+        hasNonPriceType: !!(nonPriceEl && window.getComputedStyle(nonPriceEl).display !== 'none'),
+        hasQtyInputs: hasQtyInputs,
         options: Array.from(sel.options).map((opt) => ({
             value: opt.value || '',
             text: (opt.textContent || '').trim(),
             disabled: !!opt.disabled,
         })),
+    };
+})()
+'''
+
+CONST_TICKET_POSTBACK_TIMEOUT = 5.0
+CONST_TICKET_POSTBACK_MAX_RETRIES = 3
+
+CONST_TICKET_POSTBACK_STATE_JS = '''
+(() => {
+    const prm = (window.Sys && Sys.WebForms && Sys.WebForms.PageRequestManager)
+        ? Sys.WebForms.PageRequestManager.getInstance()
+        : null;
+    const inPostBack = !!(prm && typeof prm.get_isInAsyncPostBack === 'function'
+        && prm.get_isInAsyncPostBack());
+    const hasQtyInputs = document.querySelectorAll(
+        '#tablePriceTypeList input[type="text"], div.qty-select input[type="text"]'
+    ).length > 0;
+    const nonPriceEl = document.querySelector('[id$="_nonPriceType"]');
+    const hasNonPriceType = !!(nonPriceEl && window.getComputedStyle(nonPriceEl).display !== 'none');
+    const wraps = Array.from(document.querySelectorAll('div.ui-dialog'));
+    const hasDialog = wraps.some((w) => window.getComputedStyle(w).display !== 'none');
+    return {
+        inPostBack: inPostBack,
+        hasQtyInputs: hasQtyInputs,
+        hasNonPriceType: hasNonPriceType,
+        hasDialog: hasDialog,
+    };
+})()
+'''
+
+CONST_TICKET_READ_QTY_INPUTS_JS = '''
+(() => {
+    let source = 'tablePriceTypeList';
+    let nodes = Array.from(document.querySelectorAll('#tablePriceTypeList input[type="text"]'));
+    if (nodes.length === 0) {
+        source = 'qtySelect';
+        nodes = Array.from(document.querySelectorAll('div.qty-select input[type="text"]'));
+    }
+    return {
+        source: source,
+        inputs: nodes.map((el, index) => {
+            const row = el.closest ? el.closest('tr') : null;
+            return {
+                index: index,
+                id: el.id || '',
+                value: (el.value || '').trim(),
+                disabled: !!el.disabled,
+                rowText: row ? (row.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+            };
+        }),
     };
 })()
 '''
@@ -351,6 +411,8 @@ def _pick_kham_price_dropdown_option(options, config_dict):
         if not area_id.strip():
             continue
         text = str(opt.get("text") or "").strip()
+        if text and ("售完" in text or "sold out" in text.lower()):
+            continue
         if text and util.reset_row_text_if_match_keyword_exclude(config_dict, text):
             continue
         left = left_str.strip() if sep else ""
@@ -373,12 +435,155 @@ def _pick_kham_price_dropdown_option(options, config_dict):
     return util.get_target_item_from_matched_list([opt for opt, _ in candidates], mode)
 
 
+async def _kham_select_price_dropdown_postback(tab, url, target_value, target_text, config_dict):
+    """Stage 5: select a #PRICE option on ASP.NET WebForms (ticket.com.tw) via __doPostBack."""
+    debug = util.create_debug_logger(config_dict)
+    retry_key = f"{url}|{target_value}"
+    retries = _state.get("ticket_price_postback_retries", {})
+    if retries.get("key") != retry_key:
+        retries = {"key": retry_key, "count": 0}
+        _state["ticket_price_postback_retries"] = retries
+
+    debug.log(f"[KHAM UTK0202] Selecting postback #PRICE area '{target_text}' ({target_value})")
+    try:
+        trigger_res = await tab.evaluate(f'''
+            (() => {{
+                const sel = document.querySelector('select[id$="_PRICE"]')
+                    || document.querySelector('select#PRICE');
+                if (!sel) return {{ ok: false, reason: 'no_select' }};
+                const targetVal = {json.dumps(str(target_value))};
+                const opt = Array.from(sel.options).find((o) => o.value === targetVal);
+                if (!opt) return {{ ok: false, reason: 'option_not_found' }};
+                sel.value = targetVal;
+                if (typeof window.jQuery === 'function') {{
+                    try {{
+                        const jqSel = window.jQuery(sel);
+                        if (typeof jqSel.selectpicker === 'function') {{
+                            jqSel.selectpicker('refresh');
+                        }}
+                    }} catch (e) {{}}
+                }}
+                sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return {{ ok: true, value: sel.value }};
+            }})()
+        ''')
+    except Exception as exc:
+        debug.log(f"[KHAM UTK0202] Trigger postback #PRICE failed: {exc}")
+        return "wait"
+
+    if not isinstance(trigger_res, dict) or not trigger_res.get("ok"):
+        debug.log(f"[KHAM UTK0202] Postback #PRICE trigger rejected: {trigger_res}")
+        return "wait"
+
+    # Let setTimeout(__doPostBack, 0) start before polling UpdatePanel completion.
+    if await asyncio_sleep_with_pause_check(0.1, config_dict):
+        return "wait"
+
+    deadline = time.time() + CONST_TICKET_POSTBACK_TIMEOUT
+    while True:
+        current_url = tab.target.url if (tab and getattr(tab, "target", None)) else ""
+        if current_url and current_url != url:
+            _state.pop("ticket_price_postback_retries", None)
+            return "navigated"
+        try:
+            state = await tab.evaluate(CONST_TICKET_POSTBACK_STATE_JS)
+        except Exception:
+            state = None
+        if isinstance(state, dict):
+            if state.get("hasDialog"):
+                _state.pop("ticket_price_postback_retries", None)
+                return "navigated"
+            if not state.get("inPostBack") and (
+                state.get("hasQtyInputs") or not state.get("hasNonPriceType")
+            ):
+                _state.pop("ticket_price_postback_retries", None)
+                debug.log(f"[KHAM UTK0202] Postback #PRICE ready (qtyInputs={state.get('hasQtyInputs')})")
+                return "navigated"
+        if time.time() >= deadline:
+            break
+        if await asyncio_sleep_with_pause_check(CONST_KHAM_FAST_POLL, config_dict):
+            return "wait"
+
+    retries["count"] += 1
+    debug.log(
+        f"[KHAM UTK0202] Postback #PRICE timed out ({retries['count']}/{CONST_TICKET_POSTBACK_MAX_RETRIES})"
+    )
+    if retries["count"] >= CONST_TICKET_POSTBACK_MAX_RETRIES:
+        _state.pop("ticket_price_postback_retries", None)
+        return "reload"
+    return "wait"
+
+
+async def _ticket_assign_utk0202_quantity(tab, config_dict):
+    """Stage 6: fill ticket.com.tw UTK0202 quantity input inside #tablePriceTypeList."""
+    debug = util.create_debug_logger(config_dict)
+    target_qty = str(config_dict.get("ticket_number", 1))
+    try:
+        info = await tab.evaluate(CONST_TICKET_READ_QTY_INPUTS_JS)
+    except Exception as exc:
+        debug.log(f"[TICKET QTY] Read quantity inputs failed: {exc}")
+        return False
+
+    if not isinstance(info, dict):
+        return False
+    inputs = info.get("inputs") or []
+    source = info.get("source") or "tablePriceTypeList"
+    if not inputs:
+        debug.log("[TICKET QTY] No quantity input found on page; skipping submit")
+        return False
+
+    candidates = []
+    for item in inputs:
+        if item.get("disabled"):
+            continue
+        row_text = str(item.get("rowText") or "").strip()
+        if row_text and util.reset_row_text_if_match_keyword_exclude(config_dict, row_text):
+            continue
+        val = str(item.get("value") or "").strip()
+        if val and val != "0" and val.isdigit():
+            debug.log(f"[TICKET QTY] Quantity already set to {val}")
+            return True
+        candidates.append(item)
+
+    if not candidates:
+        debug.log(f"[TICKET QTY] All {len(inputs)} quantity inputs disabled or excluded; skipping submit")
+        return False
+
+    chosen = candidates[0]
+    selector = (
+        '#tablePriceTypeList input[type="text"]'
+        if source == "tablePriceTypeList"
+        else 'div.qty-select input[type="text"]'
+    )
+    try:
+        result = await tab.evaluate(f'''
+            (() => {{
+                {CONST_NATIVE_INPUT_SETTER_JS}
+                const nodes = document.querySelectorAll({json.dumps(selector)});
+                const input = nodes[{int(chosen["index"])}];
+                if (!input || input.disabled) return {{ ok: false, value: '' }};
+                const ok = setNativeInputValue(input, {json.dumps(target_qty)});
+                const actual = (input.value || '').trim();
+                return {{ ok: ok || (actual !== '' && actual !== '0'), value: actual }};
+            }})()
+        ''')
+    except Exception as exc:
+        debug.log(f"[TICKET QTY] Set ticket number error: {exc}")
+        return False
+
+    if isinstance(result, dict) and result.get("ok"):
+        debug.log(f"[TICKET QTY] Ticket number set to: {result.get('value')}")
+        return True
+    debug.log(f"[TICKET QTY] Failed to verify quantity input value: {result}")
+    return False
+
+
 async def _kham_direct_utk0202_ensure_price_area(tab, url, config_dict):
     """Stage 5: ensure #PRICE on a direct UTK0202 page selects a matching area.
 
-    Returns 'proceed', 'navigated', 'reload', or 'wait'. Avoids triggering
-    PRICE_SelectChange() when the desired option is already selected (or when
-    #PERFORMANCE_SHOW_TIME is absent, which would navigate to undefined).
+    Returns 'proceed', 'navigated', 'reload', or 'wait'. Supports both kham
+    URL-navigation (#PRICE) and ticket.com.tw ASP.NET UpdatePanel postback
+    (select[id$="_PRICE"]).
     """
     debug = util.create_debug_logger(config_dict)
     try:
@@ -390,9 +595,12 @@ async def _kham_direct_utk0202_ensure_price_area(tab, url, config_dict):
         return "proceed"
 
     current_value = str(dropdown.get("value") or "").strip()
+    uses_postback = bool(dropdown.get("usesPostBack"))
+    has_non_price = bool(dropdown.get("hasNonPriceType"))
+    has_qty_inputs = bool(dropdown.get("hasQtyInputs"))
     area_select = config_dict.get("area_auto_select", {})
     if not area_select.get("enable", True):
-        if current_value and current_value != "-1":
+        if current_value and current_value != "-1" and (not uses_postback or has_qty_inputs or not has_non_price):
             return "proceed"
         debug.log("[KHAM UTK0202] area_auto_select disabled and #PRICE unselected; waiting")
         return "wait"
@@ -402,7 +610,16 @@ async def _kham_direct_utk0202_ensure_price_area(tab, url, config_dict):
         debug.log(f"[KHAM UTK0202] No matching #PRICE option ({len(dropdown.get('options', []))} total); reloading")
         return "reload"
 
-    if chosen["value"] == current_value and current_value != "-1":
+    already_selected = (chosen["value"] == current_value and current_value != "-1")
+    if uses_postback:
+        if already_selected and (has_qty_inputs or not has_non_price):
+            _state.pop("ticket_price_postback_retries", None)
+            return "proceed"
+        return await _kham_select_price_dropdown_postback(
+            tab, url, chosen["value"], chosen["text"], config_dict
+        )
+
+    if already_selected:
         return "proceed"
 
     area_id = chosen["value"].partition("|")[0].strip()
@@ -3716,10 +3933,11 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                             if dialog_result == "success":
                                 debug.log("[SUBMIT] Waiting for page transition after success...")
                                 # Stage 10: compare against pre_submit_url so fast transitions are never missed
-                                url_changed, new_url = await _kham_wait_for_url_change(
-                                    tab, pre_submit_url, config_dict, timeout=30.0, interval=0.05
+                                url_changed = await _kham_wait_for_url_change(
+                                    tab, pre_submit_url, config_dict, timeout=30.0, poll_interval=0.05
                                 )
                                 if url_changed:
+                                    new_url = tab.target.url if (tab and getattr(tab, "target", None)) else ""
                                     debug.log(f"[SUBMIT] Page transitioned to {new_url}")
                                 else:
                                     debug.log("[SUBMIT] CRITICAL: Success dialog but URL never changed after 30s")
@@ -3729,10 +3947,11 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                                 await asyncio_sleep_with_pause_check(0.3, config_dict)
 
                             else:
-                                url_changed, new_url = await _kham_wait_for_url_change(
-                                    tab, pre_submit_url, config_dict, timeout=5.0, interval=0.05
+                                url_changed = await _kham_wait_for_url_change(
+                                    tab, pre_submit_url, config_dict, timeout=5.0, poll_interval=0.05
                                 )
                                 if url_changed:
+                                    new_url = tab.target.url if (tab and getattr(tab, "target", None)) else ""
                                     debug.log(f"[SUBMIT] Page transitioned to {new_url}")
                         else:
                             debug.log("[SUBMIT] Add shopping cart button not found")
@@ -3928,23 +4147,14 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
             # Set ticket number
             # For Kham UTK0202 page, there may be multiple ticket types (原價, 身心障礙票, etc.)
             # We need to select the correct input based on ticket type name
+            is_ticket_number_ready = True
             if is_rwd_amount_page:
                 pass  # assigned at the top of this branch
             elif "ticket.com.tw" in url:
-                select_query = 'div.qty-select input[type="text"]'
-                try:
-                    await tab.evaluate(f'''
-                        (function() {{
-                            const input = document.querySelector('{select_query}');
-                            if (input && (input.value === '' || input.value === '0')) {{
-                                input.value = '{config_dict["ticket_number"]}';
-                                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                            }}
-                        }})();
-                    ''')
-                    debug.log(f"Ticket number set to: {config_dict['ticket_number']}")
-                except Exception as exc:
-                    debug.log(f"Set ticket number error: {exc}")
+                if "utk0202" in url.lower():
+                    is_ticket_number_ready = await _ticket_assign_utk0202_quantity(tab, config_dict)
+                else:
+                    await _ticket_assign_utk0202_quantity(tab, config_dict)
             elif "orders.ibon.com.tw" in url:
                 # ibon - uses SELECT dropdown for ticket number
                 select_query = 'select[id*="AMOUNT_DDL"]'
@@ -4077,7 +4287,7 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                     debug.log(f"Set ticket number error: {exc}")
 
             # Submit if captcha sent and ticket number assigned
-            if is_captcha_sent:
+            if is_captcha_sent and is_ticket_number_ready:
                 # Check if login is required (Kham only)
                 need_login = False
                 if "kham.com.tw" in url:
@@ -4153,10 +4363,11 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                             if dialog_result == "success":
                                 debug.log("[SUBMIT] Waiting for page transition after success...")
                                 # Stage 10: compare against pre_submit_url so fast transitions are never missed
-                                url_changed, new_url = await _kham_wait_for_url_change(
-                                    tab, pre_submit_url, config_dict, timeout=30.0, interval=0.05
+                                url_changed = await _kham_wait_for_url_change(
+                                    tab, pre_submit_url, config_dict, timeout=30.0, poll_interval=0.05
                                 )
                                 if url_changed:
+                                    new_url = tab.target.url if (tab and getattr(tab, "target", None)) else ""
                                     debug.log(f"[SUBMIT] Page transitioned to {new_url}")
                                 else:
                                     debug.log("[SUBMIT] CRITICAL: Success dialog but URL never changed after 30s")
@@ -4166,10 +4377,11 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                                 await asyncio_sleep_with_pause_check(0.3, config_dict)
 
                             else:
-                                url_changed, new_url = await _kham_wait_for_url_change(
-                                    tab, pre_submit_url, config_dict, timeout=5.0, interval=0.05
+                                url_changed = await _kham_wait_for_url_change(
+                                    tab, pre_submit_url, config_dict, timeout=5.0, poll_interval=0.05
                                 )
                                 if url_changed:
+                                    new_url = tab.target.url if (tab and getattr(tab, "target", None)) else ""
                                     debug.log(f"[SUBMIT] Page transitioned to {new_url}")
                         else:
                             debug.log("[SUBMIT] Add shopping cart button not found")
@@ -5344,10 +5556,11 @@ async def nodriver_kham_seat_main(tab, config_dict, ocr, domain_name):
                     debug.log(f"[KHAM SUBMIT] URL before submit: {pre_submit_url}")
 
                     # Check if URL changed (maximum 15 seconds wait - more generous fallback)
-                    url_changed, new_url = await _kham_wait_for_url_change(
-                        tab, pre_submit_url, config_dict, timeout=15.0, interval=0.05
+                    url_changed = await _kham_wait_for_url_change(
+                        tab, pre_submit_url, config_dict, timeout=15.0, poll_interval=0.05
                     )
                     if url_changed:
+                        new_url = tab.target.url if (tab and getattr(tab, "target", None)) else ""
                         debug.log("[KHAM SUBMIT] Page transitioned successfully")
                         debug.log(f"[KHAM SUBMIT] New URL: {new_url}")
 
@@ -7094,28 +7307,19 @@ async def nodriver_ticket_close_dialog_with_retry(tab, config_dict, max_attempts
     dialog_closed = False
 
     for attempt in range(max_attempts):
-        try:
-            # 嘗試多種選擇器
-            dialog_btn = await tab.query_selector('div.ui-dialog-buttonset > button.ui-button')
-            if not dialog_btn:
-                dialog_btn = await tab.query_selector('div.ui-dialog-buttonset > button[type="button"]')
-            if not dialog_btn:
-                dialog_btn = await tab.query_selector('.ui-dialog-buttonset button')
-
-            if dialog_btn:
-                await dialog_btn.click()
-                dialog_closed = True
-                debug.log(f"[TICKET DIALOG] Closed on attempt {attempt + 1}/{max_attempts}")
-                # 等待一下讓對話框關閉動畫完成
-                await tab.sleep(0.2)
+        close_res = await _kham_close_visible_dialog(tab)
+        if not close_res.get("open"):
+            break
+        if close_res.get("closed"):
+            dialog_closed = True
+            debug.log(f"[TICKET DIALOG] Closed on attempt {attempt + 1}/{max_attempts}")
+            await asyncio_sleep_with_pause_check(0.1, config_dict)
+            break
+        if attempt == max_attempts - 1:
+            debug.log(f"[TICKET DIALOG] Close failed after {max_attempts} attempts")
+        else:
+            if await asyncio_sleep_with_pause_check(interval, config_dict):
                 break
-        except Exception as e:
-            if attempt == max_attempts - 1:
-                debug.log(f"[TICKET DIALOG] Close failed after {max_attempts} attempts: {e}")
-
-        # 等待後再嘗試
-        if attempt < max_attempts - 1:
-            await tab.sleep(interval)
 
     return dialog_closed
 
