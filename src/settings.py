@@ -147,6 +147,7 @@ CONST_SUPPORTED_SITES = ["https://kktix.com"
     ,"https://hotshow.hkticketing.com/ (快達票)"
     ,"https://ticketing.galaxymacau.com/ (澳門銀河)"
     ,"http://premier.ticketek.com.au"
+    ,"https://tkglobal.melon.com/ (Melon)"
     ]
 
 URL_DONATE = 'https://max-everyday.com/about/#donate'

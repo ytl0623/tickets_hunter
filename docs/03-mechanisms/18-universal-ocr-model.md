@@ -51,7 +51,9 @@ path/custom.onnx 或 charsets.json 不存在 → 記 log，return None
 2. path 為非預設的自訂路徑                          → 用使用者自訂路徑（create_universal_ocr）
 3. homepage 含 tixcraft.com / indievox.com / ticketmaster.
    → 嘗試 tixcraft_tm；載入成功則用之，否則往下
-4. 其餘情況                                         → universal
+4. homepage 為 UTK 家族或 Melon（melon.com）
+   → 官方 ddddocr（硬編）
+5. 其餘情況                                         → universal
 ```
 
 決策中以淺複製 `config_dict` 覆寫 `ocr_captcha.path` 為 tixcraft_tm 路徑後再交給 `create_universal_ocr`，不改動原設定。
@@ -82,8 +84,11 @@ if config_dict["ocr_captcha"]["enable"]:
 | **iBon** | 驗證碼流程內直接 `create_universal_ocr` | universal | 官方 ddddocr + `set_ranges(0)` |
 | **KHAM** | 主迴圈傳入的 OCR 實例 | universal | 同主迴圈回退 |
 | **FunOne** | **不使用自訓練模型** | 官方 ddddocr（硬編） | — |
+| **Melon Ticket** | 主迴圈 `create_ocr_for_platform` | 官方 ddddocr（硬編） | 官方 ddddocr + `set_ranges(1)` |
 
 **FunOne 為刻意例外**：`src/platforms/funone.py` 永遠以官方 `ddddocr.DdddOcr(beta=False)` + `set_ranges(5)` 建立並快取於模組 `_state`，即使啟用通用模型也不採用——因 FunOne 驗證碼為大寫英數，通用模型實測準確率不足。
+
+**Melon 的圖片前處理**：`#captchaImg` 是黑字透明底的 RGBA PNG（RGB 全為 0，字形只存在於 alpha 通道）。ddddocr 內部以 PIL `convert('RGB')` 會丟掉 alpha，得到全黑圖片而輸出固定亂碼，因此 `melon.py` 在辨識前先將圖片以 alpha 貼到白底。另外通用模型對 Melon 字型實測只認出 2 個字元，故由 `create_ocr_for_platform` 自動改用官方 ddddocr。
 
 ---
 
@@ -102,6 +107,7 @@ if config_dict["ocr_captcha"]["enable"]:
 | TixCraft 家族 | `1` | 純小寫 a-z | `nodriver_tixcraft.py` 啟動回退 |
 | iBon | `0` | 純數字 0-9 | `ibon.py` 驗證碼流程回退 |
 | FunOne | `5` | 大寫 A-Z + 數字 0-9 | `funone.py`（程式碼註解明載） |
+| Melon Ticket | `1` | 英文 a-z（辨識結果統一轉大寫） | `melon.py` 回退流程 |
 
 ---
 

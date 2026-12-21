@@ -73,6 +73,7 @@
 - **platforms/ibon.py** - iBon + Tour iBon 平台（25 函式）
 - **platforms/kham.py** - KHAM + ticket.com.tw + UDN + 中職售票（UTK RWD）平台（21 函式）
 - **platforms/hkticketing.py** - HKTicketing + GalaxyMacau + Ticketek 平台（30 函式）
+- **platforms/melon.py** - Melon Ticket Global 平台（29 函式）
 
 ### 🌐 支援平台清單
 
@@ -97,6 +98,7 @@
 - **TicketMaster Singapore** - https://ticketmaster.sg
 - **TicketMaster Philippines** - https://ticketmaster.ph（與新加坡同為拓元引擎；選張數頁未驗證）
 - **Ticketek Australia** - http://premier.ticketek.com.au
+- **Melon Ticket Global** - https://tkglobal.melon.com/
 
 ---
 
@@ -415,6 +417,22 @@ Fansigo 主流程
 ├── nodriver_fansigo_area_auto_select        # 區域自動選擇
 ├── nodriver_fansigo_assign_ticket_number    # 票數設定
 └── nodriver_fansigo_click_checkout          # 點擊結帳
+```
+
+### 🎫 **Melon Ticket Global** (platforms/melon.py)
+
+#### 函式清單
+```
+Melon Ticket 主流程
+├── nodriver_melon_main                      # 主控制器與彈窗分頁切換
+├── nodriver_melon_performance_main          # 節目頁流程（日期／時間／Get Tickets）
+├── nodriver_melon_date_auto_select          # 日期與場次時間自動選擇
+├── nodriver_melon_booking_main              # 訂票彈窗（#oneStopFrame）分派器與 #certification 偵測
+├── nodriver_melon_auto_fill_captcha         # 安全驗證碼視窗 OCR 自動填入、送出與重載重試
+├── nodriver_melon_area_auto_select          # stepBlock / stepSeat 選區與 ezCusPaper 座位選擇
+├── nodriver_melon_assign_ticket_number      # stepTicket 張數選擇（含不足張數降階遞補）
+├── nodriver_melon_auto_fill_and_agree       # stepDelvy 手機／海外信用卡／VISA／同意條款
+└── nodriver_melon_confirm_order             # 送出 Checkout（付款閘道由使用者手動完成）
 ```
 
 ### 🌐 **其他平台**

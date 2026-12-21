@@ -129,6 +129,12 @@ CONST_UTK_BUILTIN_OCR_DOMAINS = (
     "ticket.com.tw",
     "tickets.udnfunlife.com",
 )
+# Melon Ticket Global uses the ddddocr builtin model: its 6-character captcha
+# font does not match the universal training set (universal returns 2 chars on
+# live samples; builtin reads all 6).
+CONST_MELON_BUILTIN_OCR_DOMAINS = (
+    "melon.com",
+)
 # UTK RWD ticketing sites (中職 teams + basketball teams on the same system),
 # keyed by host. Defined here rather than in platforms/kham.py, which imports it,
 # because the OCR pick below needs the hosts and nodriver_common must not import
@@ -191,9 +197,13 @@ def create_ocr_for_platform(config_dict):
         host in CONST_UTK_RWD_TENANTS
         or any(host == d or host.endswith("." + d) for d in CONST_UTK_BUILTIN_OCR_DOMAINS)
     )
-    if is_utk_builtin:
+    is_melon_builtin = any(
+        host == d or host.endswith("." + d)
+        for d in CONST_MELON_BUILTIN_OCR_DOMAINS
+    )
+    if is_utk_builtin or is_melon_builtin:
         try:
-            ocr = ddddocr.DdddOcr(show_ad=False)
+            ocr = ddddocr.DdddOcr(show_ad=False, beta=False)
             debug = util.create_debug_logger(config_dict)
             debug.log(f"[OCR] Auto-selected ddddocr builtin model for {homepage}")
             return ocr
@@ -750,6 +760,87 @@ async def nodriver_current_url(tab, config_dict=None):
             if recovered > 0:
                 debug.log(f"[URL DIAG] websocket recovered after {recovered} silent errors")
     return url, is_quit_bot
+
+
+async def nodriver_get_live_page_target_ids(browser, timeout=2.0):
+    """Return set of live Chrome page target IDs via CDP Target.getTargets.
+
+    zendriver's browser.update_targets() appends new targets without removing
+    closed ones, so browser.tabs can retain ghost handles to closed popups.
+    Returns None only when browser has no CDP connection attribute; returns an
+    empty set when CDP fails or reports no open pages.
+    """
+    conn = getattr(browser, "connection", None)
+    if conn is None:
+        return None
+    task = asyncio.ensure_future(conn.send(cdp.target.get_targets()))
+    task.add_done_callback(_drain_url_probe)
+    try:
+        targets = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except Exception:
+        return set()
+    return {
+        t.target_id for t in (targets or [])
+        if getattr(t, "type_", "") == "page" and getattr(t, "target_id", None)
+    }
+
+
+async def nodriver_recover_live_tab(driver, current_tab, config_dict=None):
+    """Recover to a live page tab when current_tab (e.g. a closed popup) died.
+
+    Returns a live Tab only when current_tab is gone from Chrome's live target
+    list while the browser still has at least one open page tab. Returns None
+    when current_tab is still alive or the entire browser has closed.
+    """
+    if driver is None:
+        return None
+    live_page_ids = await nodriver_get_live_page_target_ids(driver)
+    if not live_page_ids:
+        return None
+
+    current_id = getattr(getattr(current_tab, "target", None), "target_id", None)
+    if current_id and current_id in live_page_ids:
+        return None
+
+    update_targets = getattr(driver, "update_targets", None)
+    if update_targets:
+        task = asyncio.ensure_future(update_targets())
+        task.add_done_callback(_drain_url_probe)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+        except Exception:
+            pass
+
+    live_tabs = [
+        t for t in (getattr(driver, "tabs", None) or [])
+        if getattr(getattr(t, "target", None), "target_id", None) in live_page_ids
+    ]
+    if not live_tabs:
+        return None
+
+    def _is_web_url(u):
+        low = (u or "").lower()
+        return low.startswith(("http://", "https://")) and "127.0.0.1" not in low and "localhost" not in low
+
+    chosen = None
+    main_tab = getattr(driver, "main_tab", None)
+    if main_tab in live_tabs:
+        main_url = str(getattr(getattr(main_tab, "target", None), "url", "") or "")
+        if _is_web_url(main_url):
+            chosen = main_tab
+    if chosen is None:
+        for candidate in live_tabs:
+            cand_url = str(getattr(getattr(candidate, "target", None), "url", "") or "")
+            if _is_web_url(cand_url):
+                chosen = candidate
+                break
+    if chosen is None:
+        chosen = live_tabs[0]
+
+    chosen_url = str(getattr(getattr(chosen, "target", None), "url", "") or "")
+    reset_url_error_state()
+    print(f"[TAB] 目前分頁已關閉，自動切回存活分頁：{chosen_url}")
+    return chosen
 
 async def nodriver_resize_window(tab, config_dict):
     if len(config_dict["advanced"]["window_size"]) > 0:

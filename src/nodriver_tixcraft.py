@@ -53,6 +53,7 @@ from platforms.tixcraft import *
 from platforms.ibon import *
 from platforms.kham import *
 from platforms.hkticketing import *
+from platforms.melon import *
 
 CONST_CITYLINE_SIGN_IN_URL = "https://www.cityline.com/Login.html?targetUrl=https%3A%2F%2Fwww.cityline.com%2FEvents.html"
 CONST_CITYLINE_HK_SIGN_IN_URL = "https://www.cityline.com.hk/Login.html?targetUrl=%s"
@@ -876,6 +877,7 @@ async def main(args):
     heartbeat_task = asyncio.create_task(heartbeat_writer(
         util.get_instance_state_path(heartbeat_filename), loop_state))
     last_empty_url_log = 0.0  # [URL DIAG] Step 0: throttle empty-url diagnostics
+    last_tab_recover_attempt = 0.0
     is_quit_bot = False
     refresh_datetime_state = {
         "target_str": "",
@@ -939,10 +941,21 @@ async def main(args):
             continue
         else:
             if len(url) == 0:
+                # If only the active/popup tab closed while the browser is still
+                # alive (e.g. Melon onestop.htm popup closed), switch back to a
+                # live tab instead of idling on a dead target websocket.
+                now_mono = time.time()
+                if get_url_error_count() > 0 and now_mono - last_tab_recover_attempt >= 0.5:
+                    last_tab_recover_attempt = now_mono
+                    recovered_tab = await nodriver_recover_live_tab(driver, tab, config_dict)
+                    if recovered_tab is not None:
+                        tab = recovered_tab
+                        last_url = ""
+                        continue
+
                 # [URL DIAG] Step 0: empty url makes the loop skip all dispatch
                 # silently (this is the suspected on-sale-reload freeze point).
                 # Throttle so a sustained empty-url stretch logs ~every 2s.
-                now_mono = time.time()
                 if now_mono - last_empty_url_log >= 2.0:
                     last_empty_url_log = now_mono
                     target_url_now = getattr(getattr(tab, 'target', None), 'url', None)
@@ -1086,6 +1099,9 @@ async def main(args):
 
         if 'cityline.com' in url:
             tab = await nodriver_cityline_main(tab, url, config_dict)
+
+        if 'melon.com' in url:
+            tab = await nodriver_melon_main(tab, url, config_dict, ocr)
 
         softix_family = False
         if 'hkticketing.com' in url:

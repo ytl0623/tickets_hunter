@@ -54,6 +54,7 @@ a = Analysis(
         'platforms.ibon',
         'platforms.kham',
         'platforms.hkticketing',
+        'platforms.melon',
         # Chrome downloader dependencies
         'requests',
         # Image processing
