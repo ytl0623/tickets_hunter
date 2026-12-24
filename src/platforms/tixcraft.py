@@ -13,6 +13,7 @@ import random
 import re
 import time
 import traceback
+import urllib.parse
 import webbrowser
 
 try:
@@ -89,6 +90,7 @@ CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC = 3.0
 
 CONST_TIXCRAFT_CAPTCHA_IMAGE_ID = "TicketForm_verifyCode-image"
 CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR = "#TicketForm_verifyCode"
+CONST_TIXCRAFT_FAST_POLL_INTERVAL = 0.02
 CONST_TIXCRAFT_CAPTCHA_ERROR_KEYWORDS = (
     "verification code",
     "incorrect",
@@ -287,31 +289,100 @@ def _is_page_reload_enabled(config_dict, debug, log_tag):
     return False
 
 
-async def _tixcraft_wait_game_list(tab, config_dict=None, timeout=2.0):
-    """Stage 4: wait until #gameList rows appear or the container finishes loading.
+async def _tixcraft_fast_navigate(tab, target_url):
+    """Stage 3/4: trigger CDP Page.navigate without blocking on tab.wait() idle.
 
-    Exits immediately once rows exist or document.readyState === 'complete' with
-    #gameList present (e.g. empty/coming-soon list), avoiding multi-second waits
-    on every reload cycle.
+    zendriver's tab.get() awaits listener.idle, which stalls 0.5-1.5s while
+    banners, fonts, and analytics keep emitting CDP events even after the
+    target HTML DOM is already interactive.
+    """
+    resolved_url = target_url
+    if resolved_url.startswith("/"):
+        base_url = tab.target.url if hasattr(tab, "target") and tab.target else ""
+        if base_url:
+            resolved_url = urllib.parse.urljoin(base_url, resolved_url)
+    try:
+        await tab.send(cdp.page.navigate(resolved_url))
+        return True
+    except Exception:
+        await tab.get(resolved_url)
+        return True
+
+
+async def _tixcraft_wait_url_change(tab, prev_url, config_dict=None, timeout=1.5):
+    """Wait until the tab navigates away from prev_url, returning the new URL.
+
+    Reads tab.target.url first (non-blocking even if a JS alert opens) and
+    falls back to a shielded location.href check so transitions chain
+    immediately without waiting for the 50ms main-loop tick.
     """
     deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await check_and_handle_pause(config_dict):
+            return ""
+        if _state.get("sold_out_cooldown_until", 0) > time.time():
+            return ""
+        target_url = str(getattr(getattr(tab, "target", None), "url", "") or "")
+        if target_url and target_url != prev_url:
+            return target_url
+        try:
+            task = asyncio.create_task(tab.evaluate("window.location.href"))
+            cur_url = await asyncio.wait_for(asyncio.shield(task), timeout=0.3)
+            if isinstance(cur_url, str) and cur_url and cur_url != prev_url:
+                return cur_url
+        except Exception:
+            pass
+        if await asyncio_sleep_with_pause_check(CONST_TIXCRAFT_FAST_POLL_INTERVAL, config_dict):
+            return ""
+    return ""
+
+
+async def _tixcraft_wait_and_read_game_list(tab, config_dict=None, timeout=2.0, expected_path=""):
+    """Stage 4: wait for #gameList rows and batch-read HTML, data-href, and lang in one JS call."""
+    deadline = time.monotonic() + timeout
+    expected_path_js = json.dumps(expected_path or "")
+    js = f'''
+        (() => {{
+            const expectedPath = {expected_path_js};
+            if (expectedPath && !window.location.pathname.includes(expectedPath)) {{
+                return {{ status: 'navigating', lang: '', rows: [] }};
+            }}
+            const trs = document.querySelectorAll('#gameList > table > tbody > tr');
+            const lang = document.documentElement.lang || 'en-US';
+            if (trs.length > 0) {{
+                const rows = Array.from(trs).map((r) => {{
+                    const btn = r.querySelector('button[data-href]');
+                    return {{
+                        html: r.outerHTML,
+                        dataHref: btn ? (btn.getAttribute('data-href') || '') : '',
+                    }};
+                }});
+                return {{ status: 'rows', lang: lang, rows: rows }};
+            }}
+            if (document.readyState === 'complete' && document.querySelector('#gameList')) {{
+                return {{ status: 'empty', lang: lang, rows: [] }};
+            }}
+            return {{ status: 'loading', lang: lang, rows: [] }};
+        }})()
+    '''
     while True:
         try:
-            ready = await tab.evaluate('''
-                (() => {
-                    if (document.querySelector('#gameList > table > tbody > tr')) return 'rows';
-                    if (document.readyState === 'complete' && document.querySelector('#gameList')) return 'empty';
-                    return 'loading';
-                })()
-            ''')
-            if ready in ('rows', 'empty'):
-                return ready == 'rows'
+            task = asyncio.create_task(tab.evaluate(js))
+            res = await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+            if isinstance(res, dict) and res.get("status") in ("rows", "empty"):
+                return res
         except Exception:
             pass
         if time.monotonic() >= deadline:
-            return False
-        if await asyncio_sleep_with_pause_check(0.05, config_dict):
-            return False
+            return {"status": "timeout", "lang": "", "rows": []}
+        if await asyncio_sleep_with_pause_check(CONST_TIXCRAFT_FAST_POLL_INTERVAL, config_dict):
+            return {"status": "paused", "lang": "", "rows": []}
+
+
+async def _tixcraft_wait_game_list(tab, config_dict=None, timeout=2.0):
+    """Stage 4: wait until #gameList rows appear or the container finishes loading."""
+    res = await _tixcraft_wait_and_read_game_list(tab, config_dict=config_dict, timeout=timeout)
+    return res.get("status") == "rows"
 
 
 async def nodriver_tixcraft_redirect(tab, url):
@@ -342,9 +413,17 @@ async def nodriver_tixcraft_redirect(tab, url):
             entry_url = url.replace("/activity/detail/", "/activity/game/").split("#")[0]
             print("redirect to new url:", entry_url)
             try:
-                await tab.get(entry_url)
-                # Stage 4: exit as soon as rows or finished #gameList render
-                await _tixcraft_wait_game_list(tab, timeout=2.5)
+                # Stage 3/4: fast CDP navigate + single-shot wait & read of #gameList
+                await _tixcraft_fast_navigate(tab, entry_url)
+                game_res = await _tixcraft_wait_and_read_game_list(
+                    tab, timeout=2.5, expected_path="/activity/game/"
+                )
+                if game_res.get("status") in ("rows", "empty"):
+                    _state["prefetched_game_list"] = {
+                        "url": entry_url,
+                        "result": game_res,
+                        "ts": time.time(),
+                    }
                 ret = True
             except Exception:
                 pass
@@ -1806,6 +1885,14 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
     sold_out_text_list = ["選購一空","已售完","No tickets available","Sold out","空席なし","完売した"]
     find_ticket_text_list = ['立即訂購','Find tickets', 'Start ordering','お申込みへ進む']
 
+    # Stage 4: skip duplicate navigation while an in-flight redirect from this URL is pending
+    if (
+        _state.get("date_nav_until", 0) > time.time()
+        and _state.get("date_nav_url", "") == url
+    ):
+        debug.log("[DATE SELECT] Navigation already in flight, waiting for page change")
+        return False
+
     game_name = ""
     if "/activity/game/" in url:
         url_split = url.split("/")
@@ -1814,15 +1901,22 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
 
     check_game_detail = "/activity/game/%s" % (game_name,) in url
 
-    area_list = None
+    all_row_meta = []
     if check_game_detail:
-        # Stage 4: exit immediately once rows render or #gameList finishes empty
-        await _tixcraft_wait_game_list(tab, config_dict, timeout=2.0)
-
-        try:
-            area_list = await tab.query_selector_all('#gameList > table > tbody > tr')
-        except Exception:
-            pass
+        # Stage 4: reuse pre-fetched game list from detail->game redirect or wait & read in one call
+        prefetched = _state.pop("prefetched_game_list", None)
+        game_res = None
+        if (
+            isinstance(prefetched, dict)
+            and prefetched.get("url") == url
+            and (time.time() - prefetched.get("ts", 0)) < 2.0
+        ):
+            game_res = prefetched.get("result")
+        if not isinstance(game_res, dict):
+            game_res = await _tixcraft_wait_and_read_game_list(tab, config_dict, timeout=2.0)
+        all_row_meta = game_res.get("rows") or []
+        if game_res.get("lang"):
+            _state["html_lang"] = game_res["lang"]
 
     # Language detection for coming soon
     is_coming_soon = False
@@ -1835,7 +1929,7 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
     if 'html_lang' not in _state:
         try:
             _state['html_lang'] = await tab.evaluate('document.documentElement.lang') or 'en-US'
-        except:
+        except Exception:
             _state['html_lang'] = 'en-US'
     html_lang = _state['html_lang']
 
@@ -1843,34 +1937,17 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
 
     matched_blocks = None
     formated_area_list = None
-    row_href_by_element = {}
+    row_href_by_index = {}
 
-    if area_list and len(area_list) > 0:
+    if all_row_meta:
         formated_area_list = []
         formated_area_list_text = []
-        # Stage 4: batch fetch row HTML and button[data-href] in one CDP round-trip
-        all_row_meta = None
-        try:
-            all_row_meta = await tab.evaluate('''
-                (() => Array.from(document.querySelectorAll('#gameList > table > tbody > tr')).map((r) => {
-                    const btn = r.querySelector('button[data-href]');
-                    return {
-                        html: r.outerHTML,
-                        dataHref: btn ? (btn.getAttribute('data-href') || '') : '',
-                    };
-                }))()
-            ''')
-        except Exception:
-            pass
-        for i, row in enumerate(area_list):
+        for i, meta in enumerate(all_row_meta):
             try:
-                if all_row_meta and i < len(all_row_meta):
-                    row_html = all_row_meta[i].get('html', '')
-                    cached_href = all_row_meta[i].get('dataHref', '')
-                    if cached_href:
-                        row_href_by_element[id(row)] = cached_href
-                else:
-                    row_html = await row.get_html()
+                row_html = meta.get('html', '')
+                cached_href = meta.get('dataHref', '')
+                if cached_href:
+                    row_href_by_index[i] = cached_href
                 row_text = util.remove_html_tags(row_html)
             except Exception:
                 break
@@ -1895,13 +1972,11 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
                     for sold_out_item in sold_out_text_list:
                         if sold_out_item in row_text[-(len(sold_out_item)+5):]:
                             row_is_enabled = False
-                            # 移除：售完訊息過度詳細
                             break
 
                 if row_is_enabled:
-                    formated_area_list.append(row)
+                    formated_area_list.append(i)
                     formated_area_list_text.append(row_text)
-                    # 移除：可用場次訊息過度詳細
 
         # T004-T008: NEW LOGIC - Early return pattern (Feature 003)
         # Keyword priority matching: first match wins and stops immediately
@@ -1993,13 +2068,13 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
         target_area = util.get_target_item_from_matched_list(matched_blocks, auto_select_mode)
 
     if debug.enabled:
-        if target_area and matched_blocks:
+        if target_area is not None and matched_blocks:
             # Find which index was selected
             try:
                 target_index = matched_blocks.index(target_area) if target_area in matched_blocks else -1
                 debug.log(f"[DATE SELECT] Auto-select mode: {auto_select_mode}")
                 debug.log(f"[DATE SELECT] Selected target: #{target_index + 1}/{len(matched_blocks)}")
-            except:
+            except Exception:
                 debug.log(f"[DATE SELECT] Auto-select mode: {auto_select_mode}")
                 debug.log(f"[DATE SELECT] Target selected from {len(matched_blocks)} matched dates")
         elif not matched_blocks or len(matched_blocks) == 0:
@@ -2009,26 +2084,40 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
 
     # 移除：內部選擇細節過度詳細
 
-    if target_area:
+    if target_area is not None:
         # Priority: button with data-href (tixcraft/indievox) > regular link > regular button
         # IMPORTANT: Search within target_area, not the whole page
         click_method_used = None
+        target_row_index = target_area if isinstance(target_area, int) else None
+        target_row_el = None if target_row_index is not None else target_area
         try:
             debug.log("[DATE SELECT] Trying button[data-href] method within target_area...")
 
             # Method 1: button[data-href] within target_area (tixcraft/indievox specific)
-            # Stage 4: reuse cached data-href from batch fetch to skip 2 extra CDP round-trips
-            data_href = row_href_by_element.get(id(target_area))
+            # Stage 4: reuse cached data-href from batch fetch to skip extra CDP round-trips
+            data_href = row_href_by_index.get(target_row_index) if target_row_index is not None else None
             if not data_href:
-                button_with_href = await target_area.query_selector('button[data-href]')
-                if button_with_href:
-                    await button_with_href.update()
-                    button_attrs = button_with_href.attrs or {}
-                    data_href = button_attrs.get('data-href')
+                if target_row_el is None and target_row_index is not None:
+                    row_els = await tab.query_selector_all('#gameList > table > tbody > tr')
+                    if row_els and target_row_index < len(row_els):
+                        target_row_el = row_els[target_row_index]
+                if target_row_el is not None:
+                    button_with_href = await target_row_el.query_selector('button[data-href]')
+                    if button_with_href:
+                        await button_with_href.update()
+                        button_attrs = button_with_href.attrs or {}
+                        data_href = button_attrs.get('data-href')
 
             if data_href:
                 debug.log(f"[DATE SELECT] Navigating via button[data-href]: {data_href}")
-                await tab.get(data_href)
+                # Stage 4: fast CDP navigate without tab.wait() idle stall
+                await _tixcraft_fast_navigate(tab, data_href)
+                _state["date_nav_until"] = time.time() + 1.5
+                _state["date_nav_url"] = url
+                next_url = await _tixcraft_wait_url_change(tab, url, config_dict, timeout=1.5)
+                if next_url:
+                    _state["date_nav_until"] = 0
+                    _state["chained_next_url"] = next_url
                 is_date_clicked = True
                 click_method_used = "button[data-href]"
                 debug.log("[DATE SELECT] Successfully navigated via button[data-href]")
@@ -2041,9 +2130,13 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
         if not is_date_clicked:
             try:
                 debug.log("[DATE SELECT] Trying link <a[href]> method within target_area...")
+                if target_row_el is None and target_row_index is not None:
+                    row_els = await tab.query_selector_all('#gameList > table > tbody > tr')
+                    if row_els and target_row_index < len(row_els):
+                        target_row_el = row_els[target_row_index]
 
                 # Try link first (ticketmaster, etc)
-                link = await target_area.query_selector('a[href]')
+                link = await target_row_el.query_selector('a[href]') if target_row_el else None
                 if link:
                     debug.log("[DATE SELECT] Link found in target_area, clicking...")
                     await link.click()
@@ -2054,7 +2147,7 @@ async def nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
                     debug.log("[DATE SELECT] No link found, trying regular button within target_area...")
 
                     # Try regular button
-                    button = await target_area.query_selector('button')
+                    button = await target_row_el.query_selector('button') if target_row_el else None
                     if button:
                         debug.log("[DATE SELECT] Regular button found in target_area, clicking...")
                         await button.click()
@@ -2113,32 +2206,88 @@ async def nodriver_tixcraft_area_auto_select(tab, url, config_dict):
     auto_select_mode = config_dict["area_auto_select"]["mode"]
     area_auto_fallback = config_dict.get('area_auto_fallback', False)  # T021: Safe access for new field
 
-    try:
-        el = await tab.query_selector('.zone')
-    except:
+    # Stage 5: skip duplicate click while navigation from this area URL is already in flight
+    if (
+        _state.get("area_click_until", 0) > time.time()
+        and _state.get("area_click_url", "") == url
+    ):
+        debug.log("[AREA SELECT] Area click navigation already in flight")
         return
 
-    if not el:
+    # Stage 5: wait briefly for .zone and interactive handlers/areaUrlList, then
+    # batch-read all area texts, fonts, and URLs in ONE JS call.
+    # Avoids clicking `.zone a` while HTML is still loading before TixCraft's
+    # areaUrlList / jQuery click handlers are bound (prevents 1.5s misfire).
+    zone_snapshot = None
+    zone_deadline = time.monotonic() + 1.5
+    while True:
+        try:
+            task = asyncio.create_task(tab.evaluate('''
+                (() => {
+                    const zone = document.querySelector('.zone');
+                    const complete = document.readyState === 'complete';
+                    if (!zone) {
+                        return { hasZone: false, complete: complete, ready: false, areas: [], liCount: 0 };
+                    }
+                    const links = Array.from(zone.querySelectorAll('a'));
+                    const areas = links.map((a) => {
+                        const id = a.id || '';
+                        const href = (a.getAttribute('href') || '').trim();
+                        let areaUrl = '';
+                        try {
+                            if (typeof areaUrlList !== 'undefined' && areaUrlList && id && areaUrlList[id]) {
+                                areaUrl = String(areaUrlList[id]);
+                            }
+                        } catch (e) {}
+                        return {
+                            text: (a.innerText || '').trim(),
+                            fontText: (a.querySelector('font')?.textContent || '').trim(),
+                            id: id,
+                            href: href,
+                            areaUrl: areaUrl,
+                        };
+                    });
+                    const hasAreaUrl = areas.some((x) => !!x.areaUrl);
+                    const hasDirectHref = areas.some(
+                        (x) => x.href && !x.href.startsWith('#') && !x.href.toLowerCase().startsWith('javascript:')
+                    );
+                    let jqReady = false;
+                    try {
+                        jqReady = (typeof jQuery !== 'undefined' && !!jQuery.isReady);
+                    } catch (e) {}
+                    const ready = hasAreaUrl || hasDirectHref || jqReady || complete;
+                    const liCount = links.length === 0 ? zone.querySelectorAll('li').length : 0;
+                    return {
+                        hasZone: true,
+                        complete: complete,
+                        ready: ready,
+                        areas: areas,
+                        liCount: liCount,
+                    };
+                })()
+            '''))
+            snap = await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+            if isinstance(snap, dict) and snap.get("hasZone"):
+                if (snap.get("areas") and snap.get("ready")) or snap.get("complete"):
+                    zone_snapshot = snap
+                    break
+            elif isinstance(snap, dict) and snap.get("complete"):
+                return
+        except Exception:
+            pass
+        if time.monotonic() >= zone_deadline:
+            return
+        if await asyncio_sleep_with_pause_check(CONST_TIXCRAFT_FAST_POLL_INTERVAL, config_dict):
+            return
+
+    if not zone_snapshot or not zone_snapshot.get("hasZone"):
         return
 
-    # Batch pre-fetch: one JS call to get all area text and font data
-    area_list_cache = None
-    area_text_cache = None
-    try:
-        area_list_cache = await el.query_selector_all('a')
-        area_text_cache = await tab.evaluate("""
-            Array.from(document.querySelectorAll('.zone a')).map(a => ({
-                text: a.innerText.trim(),
-                fontText: a.querySelector('font')?.textContent?.trim() ?? ''
-            }))
-        """)
-        if area_list_cache and area_text_cache and len(area_list_cache) != len(area_text_cache):
-            area_text_cache = None
-        if area_text_cache:
-            debug.log(f"[AREA KEYWORD] Batch pre-fetch: {len(area_text_cache)} areas cached")
-    except:
-        area_list_cache = None
-        area_text_cache = None
+    area_text_cache = zone_snapshot.get("areas") or []
+    area_list_cache = list(range(len(area_text_cache)))
+    el = {"li_count": zone_snapshot.get("liCount", 0)}
+    if area_text_cache:
+        debug.log(f"[AREA KEYWORD] Batch pre-fetch: {len(area_text_cache)} areas cached")
 
     is_need_refresh = False
     matched_blocks = None
@@ -2207,14 +2356,16 @@ async def nodriver_tixcraft_area_auto_select(tab, url, config_dict):
         target_area = None  # Skip selection when no options available
     else:
         target_area = util.get_target_item_from_matched_list(matched_blocks, auto_select_mode)
-    if target_area:
+    if target_area is not None:
         # T013: Log selected area with selection type (reuse batch text cache to avoid extra CDP call)
         if debug.enabled:
             try:
                 area_text = ""
-                if area_list_cache and area_text_cache and target_area in area_list_cache:
+                if isinstance(target_area, int) and area_text_cache and target_area < len(area_text_cache):
+                    area_text = area_text_cache[target_area].get('text', '')
+                elif area_list_cache and area_text_cache and target_area in area_list_cache:
                     area_text = area_text_cache[area_list_cache.index(target_area)].get('text', '')
-                if not area_text:
+                if not area_text and not isinstance(target_area, int):
                     area_html = await target_area.get_html()
                     area_text = util.remove_html_tags(area_html)
                 area_text = area_text[:80] if area_text else "Unknown"
@@ -2223,16 +2374,73 @@ async def nodriver_tixcraft_area_auto_select(tab, url, config_dict):
             except Exception:
                 pass  # If text extraction fails, skip logging
 
-        try:
-            await target_area.click()
-        except Exception:
+        clicked = False
+        direct_area_url = ""
+        if isinstance(target_area, int) and area_text_cache and target_area < len(area_text_cache):
+            area_meta = area_text_cache[target_area]
+            direct_area_url = (area_meta.get("areaUrl") or "").strip()
+            if not direct_area_url:
+                raw_href = (area_meta.get("href") or "").strip()
+                if raw_href and not raw_href.startswith("#") and not raw_href.lower().startswith("javascript:"):
+                    direct_area_url = raw_href
+
+        if direct_area_url:
+            # Stage 5: direct CDP navigate when areaUrlList[id] or a real href is
+            # already available (skips waiting for jQuery click handlers).
             try:
-                # Element.apply, not Element.evaluate: zendriver defines
-                # evaluate on Tab only and Element.__getattr__ returns None for
-                # unknown names, so .evaluate(...) is a TypeError.
-                await target_area.apply('(el) => el.click()')
+                debug.log(f"[AREA SELECT] Navigating directly to area URL: {direct_area_url}")
+                await _tixcraft_fast_navigate(tab, direct_area_url)
+                clicked = True
             except Exception:
-                pass
+                clicked = False
+
+        if not clicked and isinstance(target_area, int):
+            # Stage 5: click target link directly in 1 CDP round-trip instead of
+            # fetching all Element handles + scroll_into_view + box_model + mouse events.
+            try:
+                clicked = bool(await tab.evaluate(f'''
+                    (() => {{
+                        const links = document.querySelectorAll('.zone a');
+                        const target = links[{target_area}];
+                        if (!target) return false;
+                        target.click();
+                        return true;
+                    }})()
+                '''))
+            except Exception:
+                clicked = False
+            if not clicked:
+                try:
+                    links = await tab.query_selector_all('.zone a')
+                    if links and target_area < len(links):
+                        await links[target_area].click()
+                        clicked = True
+                except Exception:
+                    pass
+        elif not clicked:
+            try:
+                await target_area.click()
+                clicked = True
+            except Exception:
+                try:
+                    # Element.apply, not Element.evaluate: zendriver defines
+                    # evaluate on Tab only and Element.__getattr__ returns None for
+                    # unknown names, so .evaluate(...) is a TypeError.
+                    await target_area.apply('(el) => el.click()')
+                    clicked = True
+                except Exception:
+                    pass
+
+        if clicked:
+            _state["area_click_until"] = time.time() + 1.0
+            _state["area_click_url"] = url
+            next_url = await _tixcraft_wait_url_change(tab, url, config_dict, timeout=1.5)
+            if next_url:
+                _state["area_click_until"] = 0
+                _state["chained_next_url"] = next_url
+            else:
+                # Navigation did not start in time; allow immediate retry next tick
+                _state["area_click_until"] = 0
 
     # Auto refresh if needed (simple wait mode, consistent with TicketPlus/iBon/FamiTicket)
     if is_need_refresh and _is_page_reload_enabled(config_dict, debug, "AREA SELECT"):
@@ -2287,10 +2495,13 @@ async def nodriver_get_tixcraft_target_area(el, config_dict, area_keyword_item,
         # means every area is sold out (issue #448). Counted only for the log.
         listed_count = 0
         if debug.enabled:
-            try:
-                listed_count = len(await el.query_selector_all('li'))
-            except Exception:
-                pass
+            if isinstance(el, dict):
+                listed_count = int(el.get("li_count", 0))
+            else:
+                try:
+                    listed_count = len(await el.query_selector_all('li'))
+                except Exception:
+                    pass
         if listed_count > 0:
             debug.log(f"[AREA KEYWORD] No clickable area: all {listed_count} listed areas are sold out")
         else:
@@ -2499,20 +2710,24 @@ async def nodriver_tixcraft_assign_ticket_number(tab, config_dict):
     debug = util.create_debug_logger(config_dict)
     is_ticket_number_assigned = False
 
-    # 等待票券選擇器出現（智慧等待，取代固定延遲）
-    try:
-        await tab.wait_for('.mobile-select, select[id*="TicketForm_ticketPrice_"]', timeout=2)
-    except Exception:
-        pass  # Continue even if timeout, will try to read selectors below
-
-    # Stage 6: batch-read all ticket selects, options, values, and row names in ONE CDP call
+    # Stage 6: query-first 20ms poll of CONST_TIXCRAFT_TICKET_SELECTS_JS.
+    # Avoids zendriver Tab.wait_for()'s unconditional 500ms post-match sleep
+    # and eliminates an extra query_selector round-trip.
     selects_meta = []
-    try:
-        raw_meta = await tab.evaluate(CONST_TIXCRAFT_TICKET_SELECTS_JS)
-        if isinstance(raw_meta, list):
-            selects_meta = raw_meta
-    except Exception as exc:
-        debug.log(f"[TICKET SELECT] Batch read selects failed: {exc}")
+    select_deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            task = asyncio.create_task(tab.evaluate(CONST_TIXCRAFT_TICKET_SELECTS_JS))
+            raw_meta = await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+            if isinstance(raw_meta, list) and len(raw_meta) > 0:
+                selects_meta = raw_meta
+                break
+        except Exception as exc:
+            debug.log(f"[TICKET SELECT] Batch read selects failed: {exc}")
+        if time.monotonic() >= select_deadline:
+            break
+        if await asyncio_sleep_with_pause_check(CONST_TIXCRAFT_FAST_POLL_INTERVAL, config_dict):
+            return False, None, None
 
     form_select_count = len(selects_meta)
     if form_select_count > 0:
@@ -2649,14 +2864,138 @@ async def nodriver_tixcraft_ticket_main_agree(tab, config_dict):
     if not is_finish_checkbox_click:
         debug.log("Warning: Failed to check agreement checkbox")
 
-async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, domain_name):
+async def _tixcraft_fill_agree_and_probe_captcha(tab, select_id, ticket_number,
+                                                 allow_less_tickets=False, need_fill=True):
+    """Stage 6/7/9: atomically set ticket select, check #TicketForm_agree, and probe captcha in 1 CDP call."""
+    select_id_js = json.dumps(select_id or "")
+    ticket_num_js = json.dumps(str(ticket_number))
+    allow_less_js = json.dumps(bool(allow_less_tickets))
+    need_fill_js = json.dumps(bool(need_fill))
+    img_id_js = json.dumps(CONST_TIXCRAFT_CAPTCHA_IMAGE_ID)
+    input_sel_js = json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)
+    try:
+        res = await tab.evaluate(f'''
+            (() => {{
+                const needFill = {need_fill_js};
+                const selectId = {select_id_js};
+                const targetStr = {ticket_num_js};
+                const targetNum = parseInt(targetStr, 10);
+                const allowLess = {allow_less_js};
+                const soldOutKeywords = ["選購一空", "已售完", "Sold out", "No tickets available", "空席なし", "完売した"];
+
+                let ticketFilled = !needFill;
+                if (needFill) {{
+                    const select = selectId
+                        ? document.getElementById(selectId)
+                        : (document.querySelector('.mobile-select') || document.querySelector('select[id*="TicketForm_ticketPrice_"]'));
+                    if (select) {{
+                        const targetOpt = Array.from(select.options).find((opt) => (
+                            opt.value === targetStr &&
+                            !opt.disabled &&
+                            !soldOutKeywords.includes(opt.value)
+                        ));
+                        if (targetOpt) {{
+                            select.value = targetStr;
+                            select.selectedIndex = targetOpt.index;
+                            select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            ticketFilled = true;
+                        }} else if (allowLess) {{
+                            const validOpts = Array.from(select.options).filter((opt) => {{
+                                const v = parseInt(opt.value, 10);
+                                return !opt.disabled && !soldOutKeywords.includes(opt.value) && !isNaN(v) && v > 0 && v < targetNum;
+                            }});
+                            if (validOpts.length > 0) {{
+                                const maxOpt = validOpts.reduce((best, opt) => (
+                                    parseInt(opt.value, 10) > parseInt(best.value, 10) ? opt : best
+                                ));
+                                select.value = maxOpt.value;
+                                select.selectedIndex = maxOpt.index;
+                                select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                ticketFilled = true;
+                            }}
+                        }}
+                    }}
+                }}
+
+                let agreeOk = false;
+                let agreeReason = 'not found';
+                const checkbox = document.querySelector('#TicketForm_agree');
+                if (checkbox) {{
+                    if (checkbox.checked) {{
+                        agreeOk = true;
+                        agreeReason = 'already checked';
+                    }} else {{
+                        checkbox.click();
+                        if (checkbox.checked) {{
+                            agreeOk = true;
+                            agreeReason = 'click';
+                        }} else {{
+                            checkbox.checked = true;
+                            checkbox.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            agreeOk = !!checkbox.checked;
+                            agreeReason = agreeOk ? 'forced' : 'refused';
+                        }}
+                    }}
+                }}
+
+                const verifyInput = document.querySelector({input_sel_js});
+                const img = document.getElementById({img_id_js});
+                const hasCaptcha = !!(verifyInput || img);
+                let yiiHash = 0;
+                try {{
+                    if (typeof jQuery !== 'undefined') {{
+                        const d = jQuery('body').data('yiiCaptcha/ticket/captcha');
+                        if (d && d[0]) yiiHash = Number(d[0]) || 0;
+                    }}
+                }} catch (e) {{}}
+
+                let captchaStatus = 'no_img';
+                let captchaDataUrl = '';
+                if (img) {{
+                    const src = img.getAttribute('src') || '';
+                    if (!src || src.indexOf('data:image/gif') === 0 || !img.complete || img.naturalWidth <= 1 || img.naturalHeight <= 1) {{
+                        captchaStatus = 'loading';
+                    }} else {{
+                        try {{
+                            const canvas = document.createElement('canvas');
+                            canvas.width = img.naturalWidth;
+                            canvas.height = img.naturalHeight;
+                            const ctx = canvas.getContext('2d');
+                            ctx.drawImage(img, 0, 0);
+                            captchaDataUrl = canvas.toDataURL('image/png');
+                            captchaStatus = 'ok';
+                        }} catch (e) {{
+                            captchaStatus = 'tainted';
+                        }}
+                    }}
+                }}
+
+                return {{
+                    ticketFilled: ticketFilled,
+                    agreeOk: agreeOk,
+                    agreeReason: agreeReason,
+                    hasCaptcha: hasCaptcha,
+                    inputExists: !!verifyInput,
+                    yiiHash: yiiHash,
+                    captchaStatus: captchaStatus,
+                    captchaDataUrl: captchaDataUrl,
+                }};
+            }})()
+        ''')
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, domain_name, current_url=None):
     # 函數開始時檢查暫停
     if await check_and_handle_pause(config_dict):
         return False
     debug = util.create_debug_logger(config_dict)
 
-    # 檢查是否已經設定過票券數量（方案 B：狀態標記）
-    current_url, _ = await nodriver_current_url(tab)
+    # Stage 6: reuse current_url from nodriver_tixcraft_main to avoid an extra CDP round-trip
+    if not current_url:
+        current_url, _ = await nodriver_current_url(tab)
     ticket_number = str(config_dict["ticket_number"])
     allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False)
     ticket_state_key = f"ticket_assigned_{current_url}_{ticket_number}_{int(allow_less_tickets)}"
@@ -2672,8 +3011,14 @@ async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, 
     if ticket_state_key in _state and _state[ticket_state_key]:
         debug.log(f"Ticket number already set ({ticket_number}), skipping")
 
-        # Ensure agreement checkbox is checked (even if ticket number already set)
-        await nodriver_tixcraft_ticket_main_agree(tab, config_dict)
+        # Stage 7/9: check agreement and pre-probe captcha in one CDP call
+        atomic_res = await _tixcraft_fill_agree_and_probe_captcha(
+            tab, None, ticket_number, allow_less_tickets=allow_less_tickets, need_fill=False
+        )
+        if not (atomic_res and atomic_res.get("agreeOk")):
+            await nodriver_tixcraft_ticket_main_agree(tab, config_dict)
+        else:
+            debug.log(f"Checkbox result: True ({atomic_res.get('agreeReason')})")
 
         # Reset OCR state if captcha alert detected (wrong answer submitted)
         if _state.get("captcha_alert_detected", False):
@@ -2683,30 +3028,49 @@ async def nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, 
         # Skip OCR if already completed on this URL (non-force_submit mode only)
         is_force_submit = config_dict["ocr_captcha"]["force_submit"]
         if is_force_submit or _state.get("ocr_completed_url", "") != current_url:
-            await nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Browser, domain_name)
+            await nodriver_tixcraft_ticket_main_ocr(
+                tab, config_dict, ocr, Captcha_Browser, domain_name,
+                current_url=current_url, prefetched_captcha=atomic_res,
+            )
         return
 
     # Stage 6 before Stage 9: assign_ticket_number waits for the ticket form DOM,
     # so checking #TicketForm_agree right after succeeds on the first try with 0ms delay.
     is_ticket_number_assigned, select_obj, select_id = await nodriver_tixcraft_assign_ticket_number(tab, config_dict)
 
-    if not is_ticket_number_assigned:
+    need_fill = not is_ticket_number_assigned and (select_obj is not None or select_id is not None)
+    if need_fill:
         debug.log(f"Setting ticket number: {ticket_number}")
-        is_ticket_number_assigned = await nodriver_ticket_number_select_fill(
-            tab,
-            select_obj,
-            ticket_number,
-            select_id,
-            allow_less_tickets=allow_less_tickets,
-        )
 
-    await nodriver_tixcraft_ticket_main_agree(tab, config_dict)
+    # Stage 6/7/9: combine ticket fill, #TicketForm_agree check, and captcha probe in 1 CDP call
+    atomic_res = await _tixcraft_fill_agree_and_probe_captcha(
+        tab, select_id, ticket_number, allow_less_tickets=allow_less_tickets, need_fill=need_fill
+    )
+    if need_fill:
+        if atomic_res is not None:
+            is_ticket_number_assigned = bool(atomic_res.get("ticketFilled"))
+        else:
+            is_ticket_number_assigned = await nodriver_ticket_number_select_fill(
+                tab,
+                select_obj,
+                ticket_number,
+                select_id,
+                allow_less_tickets=allow_less_tickets,
+            )
+
+    if atomic_res and atomic_res.get("agreeOk"):
+        debug.log(f"Checkbox result: True ({atomic_res.get('agreeReason')})")
+    else:
+        await nodriver_tixcraft_ticket_main_agree(tab, config_dict)
 
     # Record state after successful setting
     if is_ticket_number_assigned:
         _state[ticket_state_key] = True
         debug.log("Ticket number set successfully, starting OCR captcha processing")
-        await nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Browser, domain_name)
+        await nodriver_tixcraft_ticket_main_ocr(
+            tab, config_dict, ocr, Captcha_Browser, domain_name,
+            current_url=current_url, prefetched_captcha=atomic_res,
+        )
     else:
         # T026: Fix Issue #174 - reload page when ticket number cannot be set
         # This prevents infinite loop when desired ticket count is unavailable
@@ -2784,24 +3148,114 @@ async def _tixcraft_probe_captcha_canvas(tab, image_id=CONST_TIXCRAFT_CAPTCHA_IM
 
 async def _tixcraft_read_captcha_canvas(tab, image_id=CONST_TIXCRAFT_CAPTCHA_IMAGE_ID,
                                         config_dict=None, timeout=3.0, prev_src=""):
-    """Stage 7: poll <canvas> at naturalWidth x naturalHeight until image is ready."""
+    """Stage 7: wait in-page for captcha <img> decode via onload/MutationObserver and return PNG bytes.
+
+    Resolves on the exact millisecond Chrome finishes decoding the captcha image
+    (no 50ms CDP polling jitter) while slicing waits to 0.5s so pause stays responsive.
+    Also caches the current Yii2 captcha hash1 in _state['last_yii_captcha_hash'].
+    """
     debug = util.create_debug_logger(config_dict)
     deadline = time.monotonic() + timeout
+    img_id_js = json.dumps(image_id)
+    prev_src_js = json.dumps(prev_src or "")
+
     while True:
-        res = await _tixcraft_probe_captcha_canvas(tab, image_id=image_id)
-        status = res.get("status")
-        if status == "ok":
-            if not prev_src or res.get("src", "") != prev_src:
-                data_url = res.get("dataUrl") or ""
-                if "," in data_url:
-                    return base64.b64decode(data_url.split(",", 1)[1])
-                return None
-        elif status in ("no_img", "tainted"):
+        if await check_and_handle_pause(config_dict):
             return None
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             debug.log("[TIXCRAFT OCR] Timed out waiting for captcha image to load")
             return None
-        if await asyncio_sleep_with_pause_check(0.05, config_dict):
+        slice_sec = min(remaining, 0.5)
+        slice_ms = max(50, int(slice_sec * 1000))
+        js = f'''
+            (() => new Promise((resolve) => {{
+                const imgId = {img_id_js};
+                const prevSrc = {prev_src_js};
+                const readHash = () => {{
+                    try {{
+                        if (typeof jQuery !== 'undefined') {{
+                            const d = jQuery('body').data('yiiCaptcha/ticket/captcha');
+                            if (d && d[0]) return Number(d[0]) || 0;
+                        }}
+                    }} catch (e) {{}}
+                    return 0;
+                }};
+                const tryCapture = () => {{
+                    const img = document.getElementById(imgId);
+                    if (!img) return {{ status: 'no_img' }};
+                    const src = img.getAttribute('src') || '';
+                    if (!src || src.indexOf('data:image/gif') === 0) return null;
+                    if (prevSrc && src === prevSrc) return null;
+                    if (!img.complete || img.naturalWidth <= 1 || img.naturalHeight <= 1) return null;
+                    try {{
+                        const canvas = document.createElement('canvas');
+                        canvas.width = img.naturalWidth;
+                        canvas.height = img.naturalHeight;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0);
+                        return {{ status: 'ok', dataUrl: canvas.toDataURL('image/png'), src: src, yiiHash: readHash() }};
+                    }} catch (e) {{
+                        return {{ status: 'tainted', error: String(e) }};
+                    }}
+                }};
+                const immediate = tryCapture();
+                if (immediate) {{
+                    resolve(immediate);
+                    return;
+                }}
+                const img = document.getElementById(imgId);
+                if (!img) {{
+                    resolve({{ status: 'no_img' }});
+                    return;
+                }}
+                let done = false;
+                let obs = null;
+                let timer = null;
+                const finish = (val) => {{
+                    if (done) return;
+                    done = true;
+                    img.removeEventListener('load', onReady);
+                    if (obs) {{
+                        try {{ obs.disconnect(); }} catch (e) {{}}
+                    }}
+                    if (timer) clearTimeout(timer);
+                    resolve(val);
+                }};
+                const onReady = () => {{
+                    const r = tryCapture();
+                    if (r) finish(r);
+                }};
+                img.addEventListener('load', onReady);
+                try {{
+                    obs = new MutationObserver(onReady);
+                    obs.observe(img, {{ attributes: true, attributeFilter: ['src'] }});
+                }} catch (e) {{}}
+                timer = setTimeout(() => finish({{ status: 'loading' }}), {slice_ms});
+            }}))()
+        '''
+        res = None
+        try:
+            task = asyncio.create_task(tab.evaluate(js, await_promise=True))
+            res = await asyncio.wait_for(asyncio.shield(task), timeout=slice_sec + 0.5)
+        except Exception:
+            res = await _tixcraft_probe_captcha_canvas(tab, image_id=image_id)
+
+        if isinstance(res, dict):
+            status = res.get("status")
+            if status == "ok":
+                if "yiiHash" in res:
+                    _state["last_yii_captcha_hash"] = int(res.get("yiiHash") or 0)
+                if not prev_src or res.get("src", "") != prev_src:
+                    data_url = res.get("dataUrl") or ""
+                    if "," in data_url:
+                        return base64.b64decode(data_url.split(",", 1)[1])
+                    return None
+            elif status in ("no_img", "tainted"):
+                return None
+
+        if time.monotonic() >= deadline:
+            debug.log("[TIXCRAFT OCR] Timed out waiting for captcha image to load")
             return None
 
 
@@ -2810,6 +3264,106 @@ async def nodriver_tixcraft_keyin_captcha_code(tab, answer="", auto_submit=False
     debug = util.create_debug_logger(config_dict) if config_dict else util.create_debug_logger(enabled=False)
     is_verifyCode_editing = False
     is_form_submitted = False
+
+    # Stage 7/9/10 fast path: when auto-submitting an OCR answer, check visibility,
+    # fill via native input setter, verify ticket count + agreement + captcha, and
+    # focus the input in ONE CDP round-trip before pressing Enter (replaces 17-21
+    # round-trips of query_selector + click + char-by-char send_keys).
+    if answer and auto_submit:
+        debug.log("[TIXCRAFT CAPTCHA] Starting to fill in captcha...")
+        try:
+            ticket_number = str(config_dict.get("ticket_number", 2)) if config_dict else "2"
+            allow_less_tickets = config_dict.get("tixcraft", {}).get("allow_less_tickets", False) if config_dict else False
+            form_ready = await tab.evaluate(f'''
+                (() => {{
+                    {CONST_NATIVE_INPUT_SETTER_JS}
+                    const answer = {json.dumps(str(answer))};
+                    const verify = document.querySelector({json.dumps(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)});
+                    if (!verify || verify.disabled || verify.offsetParent === null) {{
+                        return {{ visible: false, ready: false }};
+                    }}
+                    setNativeInputValue(verify, answer);
+
+                    const isTicketmaster = window.location.href.includes('ticketmaster');
+                    const targetStr = {json.dumps(ticket_number)};
+                    const target = parseInt(targetStr, 10);
+                    const allowLess = {json.dumps(bool(allow_less_tickets))};
+                    const selects = Array.from(document.querySelectorAll(
+                        '.mobile-select, select[id*="TicketForm_ticketPrice_"]'
+                    )).filter((s) => s && !s.disabled);
+
+                    const findMatched = () => selects.find((s) => {{
+                        if (s.value === '0' || s.value === '') return false;
+                        const current = parseInt(s.value, 10);
+                        if (isNaN(current) || isNaN(target)) return false;
+                        return allowLess ? (current > 0 && current <= target) : (current === target);
+                    }});
+
+                    let matched = isTicketmaster ? true : findMatched();
+                    if (!matched && !isTicketmaster) {{
+                        for (const s of selects) {{
+                            let opt = Array.from(s.options).find(
+                                (o) => o.value === targetStr && !o.disabled
+                            );
+                            if (!opt && allowLess) {{
+                                const cands = Array.from(s.options).filter((o) => {{
+                                    const v = parseInt(o.value, 10);
+                                    return !o.disabled && !isNaN(v) && v > 0 && v <= target;
+                                }});
+                                opt = cands.sort((a, b) => parseInt(b.value, 10) - parseInt(a.value, 10))[0];
+                            }}
+                            if (opt) {{
+                                s.value = opt.value;
+                                s.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                break;
+                            }}
+                        }}
+                        matched = findMatched();
+                    }}
+
+                    const agree = document.querySelector('#TicketForm_agree');
+                    if (agree && !agree.checked) {{
+                        agree.click();
+                        if (!agree.checked) {{
+                            agree.checked = true;
+                            agree.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        }}
+                    }}
+
+                    const ticketOk = isTicketmaster ? true : !!matched;
+                    const verifyOk = !!(verify && verify.value.length === 4);
+                    const agreeOk = !!(agree && agree.checked);
+                    const ready = ticketOk && verifyOk && agreeOk;
+                    if (ready && document.activeElement !== verify) {{
+                        verify.focus();
+                    }}
+                    return {{
+                        visible: true,
+                        ticket: ticketOk,
+                        ticket_select: (!isTicketmaster && matched) ? (matched.id || matched.name || matched.className || '') : '',
+                        verify: verifyOk,
+                        agree: agreeOk,
+                        ready: ready,
+                    }};
+                }})()
+            ''')
+            if not isinstance(form_ready, dict) or not form_ready.get("visible"):
+                return is_verifyCode_editing, is_form_submitted
+            if form_ready.get("ready", False):
+                await tab.send(cdp.input_.dispatch_key_event("keyDown", code="Enter", key="Enter", text="\r", windows_virtual_key_code=13))
+                await tab.send(cdp.input_.dispatch_key_event("keyUp", code="Enter", key="Enter", text="\r", windows_virtual_key_code=13))
+                is_verifyCode_editing = False
+                is_form_submitted = True
+                _state["captcha_submit_until"] = time.time() + 1.5
+                _state["captcha_submit_url"] = tab.target.url if hasattr(tab, "target") and tab.target else ""
+            else:
+                debug.log(
+                    f"[TIXCRAFT CAPTCHA] Form not ready - Ticket:{form_ready.get('ticket')} "
+                    f"Select:{form_ready.get('ticket_select')} Captcha:{form_ready.get('verify')} Agreement:{form_ready.get('agree')}"
+                )
+        except Exception as exc:
+            debug.log(f"[TIXCRAFT CAPTCHA] Failed to input captcha: {exc}")
+        return is_verifyCode_editing, is_form_submitted
 
     # Stage 7: single JS probe for visibility and current value (avoids 3 round-trips)
     try:
@@ -3021,7 +3575,7 @@ async def nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict=None):
         prev_src = res.get("prevSrc", "")
         deadline = time.monotonic() + 2.5
         while time.monotonic() < deadline:
-            if await asyncio_sleep_with_pause_check(0.05, config_dict):
+            if await asyncio_sleep_with_pause_check(CONST_TIXCRAFT_FAST_POLL_INTERVAL, config_dict):
                 return False
             probe = await _tixcraft_probe_captcha_canvas(tab, image_id=CONST_TIXCRAFT_CAPTCHA_IMAGE_ID)
             if probe.get("status") == "ok" and (not prev_src or probe.get("src", "") != prev_src):
@@ -3032,19 +3586,19 @@ async def nodriver_tixcraft_reload_captcha(tab, domain_name, config_dict=None):
     return False
 
 async def nodriver_tixcraft_get_ocr_answer(tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name,
-                                           config_dict=None):
+                                           config_dict=None, prefetched_img_bytes=None):
     """取得驗證碼圖片並進行 OCR 識別"""
     debug = util.create_debug_logger(config_dict) if config_dict else util.create_debug_logger(enabled=False)
 
     ocr_answer = None
     if ocr is not None:
-        img_base64 = None
+        img_base64 = prefetched_img_bytes
 
-        if ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_NON_BROWSER:
+        if img_base64 is None and ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_NON_BROWSER:
             if Captcha_Browser is not None:
                 img_base64 = base64.b64decode(Captcha_Browser.request_captcha())
 
-        if ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS:
+        if img_base64 is None and ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS:
             try:
                 # Stage 7: read lossless captcha PNG via <canvas> at natural dimensions
                 img_base64 = await _tixcraft_read_captcha_canvas(
@@ -3069,7 +3623,8 @@ async def nodriver_tixcraft_get_ocr_answer(tab, ocr, ocr_captcha_image_source, C
 
 async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enable,
                                      previous_answer, Captcha_Browser,
-                                     ocr_captcha_image_source, domain_name):
+                                     ocr_captcha_image_source, domain_name,
+                                     prefetched_captcha=None):
     """OCR 自動識別主邏輯"""
     debug = util.create_debug_logger(config_dict)
 
@@ -3077,15 +3632,32 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
     is_form_submitted = False
 
     is_input_box_exist = False
+    prefetched_img_bytes = None
+    prefetched_hash = None
     if ocr is not None:
-        try:
-            # query_selector returns None when absent rather than raising, so
-            # the flag must test the result: events with no image captcha
-            # would otherwise burn the whole retry budget.
-            form_verifyCode = await tab.query_selector(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)
-            is_input_box_exist = form_verifyCode is not None
-        except Exception:
-            pass
+        if isinstance(prefetched_captcha, dict) and "inputExists" in prefetched_captcha:
+            is_input_box_exist = bool(prefetched_captcha.get("inputExists"))
+            if "yiiHash" in prefetched_captcha:
+                prefetched_hash = int(prefetched_captcha.get("yiiHash") or 0)
+            if (
+                ocr_captcha_image_source == CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS
+                and prefetched_captcha.get("captchaStatus") == "ok"
+            ):
+                data_url = prefetched_captcha.get("captchaDataUrl") or ""
+                if "," in data_url:
+                    try:
+                        prefetched_img_bytes = base64.b64decode(data_url.split(",", 1)[1])
+                    except Exception:
+                        prefetched_img_bytes = None
+        else:
+            try:
+                # query_selector returns None when absent rather than raising, so
+                # the flag must test the result: events with no image captcha
+                # would otherwise burn the whole retry budget.
+                form_verifyCode = await tab.query_selector(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR)
+                is_input_box_exist = form_verifyCode is not None
+            except Exception:
+                pass
     else:
         debug.log("[TIXCRAFT OCR] ddddocr component unavailable, you may be running on ARM")
 
@@ -3094,9 +3666,11 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
         debug.log("[TIXCRAFT OCR] previous_answer:", previous_answer)
         debug.log("[TIXCRAFT OCR] ocr_captcha_image_source:", ocr_captcha_image_source)
 
+        _state.pop("last_yii_captcha_hash", None)
         ocr_start_time = time.time()
         ocr_answer = await nodriver_tixcraft_get_ocr_answer(
-            tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name, config_dict=config_dict
+            tab, ocr, ocr_captcha_image_source, Captcha_Browser, domain_name,
+            config_dict=config_dict, prefetched_img_bytes=prefetched_img_bytes,
         )
         ocr_done_time = time.time()
         ocr_elapsed_time = ocr_done_time - ocr_start_time
@@ -3116,7 +3690,14 @@ async def nodriver_tixcraft_auto_ocr(tab, config_dict, ocr, away_from_keyboard_e
             if len(ocr_answer) == 4 and ocr_answer.isalnum():
                 # Yii2 hash pre-validation (hash available after first reload, 0 on first load)
                 if away_from_keyboard_enable:
-                    hash1 = await nodriver_get_yii_captcha_hash(tab)
+                    # Stage 7: reuse hash read alongside canvas capture to avoid an extra CDP call
+                    cached_hash = _state.pop("last_yii_captcha_hash", None)
+                    if cached_hash is not None:
+                        hash1 = cached_hash
+                    elif prefetched_hash is not None:
+                        hash1 = prefetched_hash
+                    else:
+                        hash1 = await nodriver_get_yii_captcha_hash(tab)
                     if hash1 > 0:
                         if not util.yii_captcha_verify(ocr_answer, hash1):
                             candidates = util.yii_captcha_edit1(ocr_answer, hash1)
@@ -3256,7 +3837,8 @@ async def nodriver_tixcraft_submit_without_captcha(tab, config_dict):
     return bool(clicked)
 
 
-async def nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Browser, domain_name):
+async def nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Browser, domain_name,
+                                            current_url=None, prefetched_captcha=None):
     """票券頁面 OCR 處理主函數"""
     # 函數開始時檢查暫停
     if await check_and_handle_pause(config_dict):
@@ -3267,7 +3849,11 @@ async def nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Brows
     # Handle the no-captcha case before the ocr_captcha.enable split: with OCR
     # off the manual branch below only focuses the captcha input, so an event
     # without one reaches the same dead end by a different route.
-    if not await nodriver_tixcraft_has_captcha(tab):
+    if isinstance(prefetched_captcha, dict) and "hasCaptcha" in prefetched_captcha:
+        has_captcha = bool(prefetched_captcha.get("hasCaptcha"))
+    else:
+        has_captcha = await nodriver_tixcraft_has_captcha(tab)
+    if not has_captcha:
         await nodriver_tixcraft_submit_without_captcha(tab, config_dict)
         return
 
@@ -3282,15 +3868,19 @@ async def nodriver_tixcraft_ticket_main_ocr(tab, config_dict, ocr, Captcha_Brows
     else:
         # 自動 OCR 模式
         previous_answer = None
-        current_url, _ = await nodriver_current_url(tab)
+        if not current_url:
+            current_url, _ = await nodriver_current_url(tab)
         fail_count = 0  # Track consecutive failures
         total_fail_count = 0  # Track total failures
         is_form_submitted = False
 
         for redo_ocr in range(5):
+            # Only pass prefetched_captcha on the initial pass; retries read fresh state
+            pass_prefetch = prefetched_captcha if redo_ocr == 0 else None
             is_need_redo_ocr, previous_answer, is_form_submitted = await nodriver_tixcraft_auto_ocr(
                 tab, config_dict, ocr, away_from_keyboard_enable,
-                previous_answer, Captcha_Browser, ocr_captcha_image_source, domain_name
+                previous_answer, Captcha_Browser, ocr_captcha_image_source, domain_name,
+                prefetched_captcha=pass_prefetch,
             )
 
             if is_form_submitted:
@@ -3570,17 +4160,26 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
     # and has no /activity/game/ URL at all, so the TixCraft detail->game
     # redirect can never fire there. The Ticketmaster date handler below claims
     # the detail page instead (issue #378).
+    is_redirected = False
     if "/activity/detail/" in url and 'ticketmaster' not in url:
         _state["start_time"] = time.time()
         is_redirected = await nodriver_tixcraft_redirect(tab, url)
+        # Stage 3 -> Stage 4 chain: immediately advance to date selection in the
+        # same turn instead of bouncing through the 50ms main loop and extra checks.
+        if is_redirected and not await check_and_handle_pause(config_dict):
+            url = url.replace("/activity/detail/", "/activity/game/").split("#")[0]
 
     is_date_selected = False
     # Check if this is a Ticketmaster page before using TixCraft logic
     if "/activity/game/" in url and 'ticketmaster' not in url:
-        _state["start_time"] = time.time()
+        if not is_redirected:
+            _state["start_time"] = time.time()
         if config_dict["date_auto_select"]["enable"]:
             domain_name = url.split('/')[2]
             is_date_selected = await nodriver_tixcraft_date_auto_select(tab, url, config_dict, domain_name)
+            chained_url = _state.pop("chained_next_url", "")
+            if is_date_selected and chained_url and not await check_and_handle_pause(config_dict):
+                url = chained_url
 
     # T010: Ticketmaster date selection integration (User Story 1)
     # Support both URL formats:
@@ -3613,6 +4212,9 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
             if not 'ticketmaster' in domain_name:
                 # for tixcraft
                 await nodriver_tixcraft_area_auto_select(tab, url, config_dict)
+                chained_url = _state.pop("chained_next_url", "")
+                if chained_url and not await check_and_handle_pause(config_dict):
+                    url = chained_url
 
                 _state["area_retry_count"]+=1
                 #print("count:", _state["area_retry_count"])
@@ -3694,7 +4296,7 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
     # main app, to select ticket number.
     if '/ticket/ticket/' in url:
         domain_name = url.split('/')[2]
-        await nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, domain_name)
+        await nodriver_tixcraft_ticket_main(tab, config_dict, ocr, Captcha_Browser, domain_name, current_url=url)
         _state["done_time"] = time.time()
 
         if not _state["played_sound_ticket"]:
