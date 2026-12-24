@@ -59,3 +59,8 @@ __MACOSX/
 
 # AI tool configs - may hold API tokens
 .mcp.json
+
+# Rust build artifacts
+/rust/target/
+/rust/benchmarks/latest_results.json
+

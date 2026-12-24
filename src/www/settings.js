@@ -710,6 +710,7 @@ function renderRuntimeTabTranslations() {
     applyOrRestore('#runtime_target_instance', 'aria-label', 'Runtime control target instance');
     applyOrRestore('#pause_btn', 'textContent', 'Pause');
     applyOrRestore('#resume_btn', 'textContent', 'Resume');
+    applyOrRestore('#runtime_stop_btn', 'textContent', 'Stop');
     setRowLabelForField('idle_keyword', fieldLabel('System time - <span class="text-danger">Pause</span> keywords', 'idle_keyword'));
     setRowLabelForField('resume_keyword', fieldLabel('System time - <span class="text-success">Resume</span> keywords', 'resume_keyword'));
     setRowLabelForField('idle_keyword_second', fieldLabel('Seconds - <span class="text-danger">Pause</span> keywords', 'idle_keyword_second'));
@@ -764,7 +765,7 @@ function renderRuntimeTabTranslations() {
     // Instances dashboard (Phase 3) static labels.
     applyOrRestore('#instances_panel > label', 'textContent', 'Running instances');
     applyOrRestore('#pause_all_btn', 'textContent', 'Pause all');
-    applyOrRestore('#instances_panel .text-muted.small', 'textContent', 'Refreshes every 2s; offline = no heartbeat for 30s; busy = main loop stuck for 30s+ (queue, Cloudflare or connection issue)');
+    applyOrRestore('#instances_panel .text-muted.small', 'textContent', 'Refreshes every 2s. Instances disappear after 30s without a heartbeat. Busy means no main loop progress for 30s.');
     applyOrRestore('#instances_panel thead th:nth-child(1)', 'textContent', 'Instance');
     applyOrRestore('#instances_panel thead th:nth-child(2)', 'textContent', 'Liveness');
     applyOrRestore('#instances_panel thead th:nth-child(3)', 'textContent', 'State');
@@ -805,7 +806,7 @@ function applyLanguage(language) {
     if (typeof update_multi_open_warnings === 'function') update_multi_open_warnings(last_profile_details);
     if (typeof refresh_runtime_instance_options === 'function') refresh_runtime_instance_options(last_instances_rows);
     if (typeof refresh_question_instance_options === 'function') refresh_question_instance_options(last_instances_rows);
-    if (typeof render_instances === 'function' && last_instances_rows.length) render_instances(last_instances_rows);
+    if (typeof render_instances === 'function') render_instances(last_instances_rows);
     if (typeof maxbot_status_api === 'function') maxbot_status_api();
     updateThemeStatus(document.documentElement.getAttribute('data-bs-theme') || 'light');
 
@@ -851,6 +852,7 @@ function uiText(key, extra = '') {
         'btn_pause': { 'zh-TW': '暫停', en: 'Pause' },
         'btn_resume': { 'zh-TW': '繼續', en: 'Resume' },
         'btn_stop': { 'zh-TW': '停止', en: 'Stop' },
+        'stop_failed': { 'zh-TW': `無法送出停止指令，請確認設定伺服器與實例「${extra}」的狀態。`, en: `Could not send the stop request for "${extra}". Check the settings server and instance status.` },
         'stop_confirm': { 'zh-TW': `停止會關閉實例「${extra}」的瀏覽器並結束行程，無法復原。確定要停止嗎？`, en: `Stopping closes the browser for instance "${extra}" and ends its process. This cannot be undone. Stop it?` },
         'risk_kktix': { 'zh-TW': 'KKTIX 多開風險：可能打亂排隊順序甚至被導入假排隊', en: 'KKTIX multi-open risk: may disrupt your queue order or trap you in a fake queue' },
         'risk_tixcraft': { 'zh-TW': '拓元/遠大多開風險：同帳號同活動會被踢 session', en: 'Tixcraft family multi-open risk: same account on the same event gets session-kicked' },
@@ -1942,9 +1944,24 @@ let runtime_target_instance = RUNTIME_TARGET_ALL;
 let instances_api_available = true;
 let last_instances_rows = [];
 
+// Only allow stopping a specific live instance, never the "all" selection.
+function update_runtime_stop() {
+    const live = instances_api_available && runtime_target_instance !== RUNTIME_TARGET_ALL &&
+        last_instances_rows.some(it => it.id === runtime_target_instance && it.alive);
+    $('#runtime_stop_btn').toggleClass('d-none', !live);
+}
+
+$('#runtime_stop_btn').on('click', function() {
+    if (runtime_target_instance !== RUNTIME_TARGET_ALL && instances_api_available &&
+        last_instances_rows.some(it => it.id === runtime_target_instance && it.alive)) {
+        instance_stop(runtime_target_instance);
+    }
+});
+
 function on_runtime_instance_change() {
     const sel = document.getElementById('runtime_target_instance');
     runtime_target_instance = sel ? sel.value : RUNTIME_TARGET_ALL;
+    update_runtime_stop();
     maxbot_status_api();
 }
 
@@ -1960,6 +1977,10 @@ function format_instance_option_label(it) {
 
 // Keep the runtime instance picker synced with /instances without rebuilding
 // unchanged options (rebuilding while open closes the native dropdown).
+function live_instance_rows(data) {
+    return (data?.instances || []).filter(it => it.alive);
+}
+
 function refresh_runtime_instance_options(rows) {
     const sel = document.getElementById('runtime_target_instance');
     if (!sel) return;
@@ -2075,7 +2096,7 @@ function maxbot_status_api()
     if (instances_api_available && runtime_target_instance === RUNTIME_TARGET_ALL) {
         $.get('/instances')
         .done(function(data) {
-            const rows = (data && data.instances) ? data.instances : [];
+            const rows = live_instance_rows(data);
             last_instances_rows = rows;
             refresh_runtime_instance_options(rows);
             if (runtime_target_instance === RUNTIME_TARGET_ALL) {
@@ -2085,6 +2106,7 @@ function maxbot_status_api()
         .fail(function() {
             // Older backend without /instances: hide picker and fall back to active profile tab.
             instances_api_available = false;
+            update_runtime_stop();
             $('#runtime_target_instance').addClass('d-none');
             $('#instances_panel').addClass('d-none');
             fetch_single_instance_status('', profile_query());
@@ -2140,6 +2162,7 @@ function instance_query(id) {
 function render_instances(rows) {
     const tbody = $('#instances_tbody');
     tbody.empty();
+    $('#pause_all_btn').prop('disabled', rows.length === 0);
     rows.forEach(function(it) {
         const tr = $('<tr></tr>');
         tr.append($('<td></td>').text(it.id));
@@ -2177,11 +2200,13 @@ function render_instances(rows) {
 function instances_dashboard_api() {
     $.get('/instances').done(function(data) {
         instances_api_available = true;
+        $('#instances_panel').removeClass('d-none');
         $('#runtime_target_instance').removeClass('d-none');
-        const rows = (data && data.instances) ? data.instances : [];
+        const rows = live_instance_rows(data);
         last_instances_rows = rows;
         render_instances(rows);
         refresh_runtime_instance_options(rows);
+        update_runtime_stop();
         refresh_question_instance_options(rows);
         if (runtime_target_instance === RUNTIME_TARGET_ALL) {
             render_runtime_status_from_instances(rows);
@@ -2189,6 +2214,7 @@ function instances_dashboard_api() {
     }).fail(function() {
         // Older backend without /instances: hide the panel, keep single-instance UI.
         instances_api_available = false;
+        update_runtime_stop();
         $('#instances_panel').addClass('d-none');
         $('#runtime_target_instance').addClass('d-none');
     });
@@ -2211,7 +2237,9 @@ function instance_resume(id) {
 function instance_stop(id) {
     // Irreversible (closes the browser, ends the process) -> require confirmation.
     if (!window.confirm(uiText('stop_confirm', id))) return;
-    $.get('/stop' + instance_query(id)).always(function() {
+    $.get('/stop' + instance_query(id)).fail(function() {
+        window.alert(uiText('stop_failed', id));
+    }).always(function() {
         instances_dashboard_api();
         maxbot_status_api();
     });

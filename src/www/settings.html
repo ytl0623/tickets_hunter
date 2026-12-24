@@ -1148,6 +1148,7 @@
               <span id="maxbot_status"></span>
               <button class="btn btn-primary" id="pause_btn">暫停搶票</button>
               <button class="btn btn-primary" id="resume_btn">繼續搶票</button>
+              <button type="button" class="btn btn-outline-danger d-none" id="runtime_stop_btn">停止</button>
             </div>
           </div>
         </div>
@@ -1158,7 +1159,7 @@
           <div class="col-sm-10 col-lg-8 col-xl-6">
             <div class="d-flex align-items-center mb-2">
               <button type="button" class="btn btn-sm btn-outline-warning" id="pause_all_btn" onclick="pause_all_instances()">全部暫停</button>
-              <span class="text-muted small ms-2">每 2 秒更新；離線 = 逾 30 秒無心跳；忙碌 = 主迴圈逾 30 秒沒有進展（排隊、Cloudflare 或連線異常）</span>
+              <span class="text-muted small ms-2">每 2 秒更新。超過 30 秒沒有心跳的實例會從清單移除。忙碌表示主迴圈超過 30 秒沒有進展。</span>
             </div>
             <div class="table-responsive">
               <table class="table table-sm align-middle mb-0">
@@ -1344,6 +1345,6 @@
 </div>
 
   <script src="help-content.js?v=2026120513"></script>
-  <script src="settings.js?v=2026121801"></script>
+  <script src="settings.js?v=2026122502"></script>
 </body>
 </html>
