@@ -45,6 +45,7 @@ struct WorkerState {
     proc: Option<WorkerProc>,
     ready: bool,
     fingerprint: String,
+    profile: String,
     next_id: u64,
     last_error: Option<String>,
     last_error_logged: String,
@@ -57,6 +58,7 @@ impl Default for WorkerState {
             proc: None,
             ready: false,
             fingerprint: String::new(),
+            profile: "ibon".to_string(),
             next_id: 1,
             last_error: None,
             last_error_logged: String::new(),
@@ -123,14 +125,16 @@ fn python_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-async fn spawn_worker(config: &Value) -> Result<WorkerProc> {
+async fn spawn_worker(config: &Value, profile: &str) -> Result<WorkerProc> {
     let app_root = util::get_app_root();
     let homepage = config.get("homepage").and_then(Value::as_str).unwrap_or("");
     let ocr_cfg = config.get("ocr_captcha").cloned().unwrap_or(Value::Null);
     let init_line = json!({
         "cmd": "init",
+        "profile": profile,
         "homepage": homepage,
         "app_root": app_root.to_string_lossy(),
+        "config_key": ocr_config_fingerprint(config),
         "ocr_captcha": ocr_cfg,
     })
     .to_string()
@@ -249,8 +253,15 @@ fn mark_failed(state: &mut WorkerState, err: String) {
     state.retry_after = Some(Instant::now() + CONST_RETRY_BACKOFF);
 }
 
-async fn ensure_ready_locked(state: &mut WorkerState, config: &Value) -> Result<()> {
+async fn ensure_ready_locked(
+    state: &mut WorkerState,
+    config: &Value,
+    profile: &str,
+) -> Result<()> {
     let fingerprint = ocr_config_fingerprint(config);
+    if !profile.is_empty() {
+        state.profile = profile.to_string();
+    }
     if state.ready && state.proc.is_some() && state.fingerprint == fingerprint {
         return Ok(());
     }
@@ -276,7 +287,10 @@ async fn ensure_ready_locked(state: &mut WorkerState, config: &Value) -> Result<
         }
     }
 
-    let startup = tokio::time::timeout(CONST_INIT_TIMEOUT, spawn_worker(config))
+    let startup = tokio::time::timeout(
+        CONST_INIT_TIMEOUT,
+        spawn_worker(config, &state.profile),
+    )
         .await
         .unwrap_or_else(|_| Err(anyhow!("OCR startup timed out")));
     match startup {
@@ -308,7 +322,13 @@ async fn ensure_ready_locked(state: &mut WorkerState, config: &Value) -> Result<
     }
 }
 
-async fn classify_locked(state: &mut WorkerState, image_b64: &str) -> Result<String> {
+async fn classify_locked(
+    state: &mut WorkerState,
+    config: &Value,
+    profile: &str,
+    image_b64: &str,
+    white_bg: bool,
+) -> Result<String> {
     let Some(mut proc) = state.proc.take() else {
         return Err(anyhow!("OCR worker not started"));
     };
@@ -316,7 +336,10 @@ async fn classify_locked(state: &mut WorkerState, image_b64: &str) -> Result<Str
     state.next_id = state.next_id.wrapping_add(1);
     let payload = json!({
         "id": request_id,
+        "profile": profile,
         "image_b64": image_b64,
+        "preprocess": if white_bg { "white_bg" } else { "" },
+        "config_key": ocr_config_fingerprint(config),
     })
     .to_string()
         + "\n";
@@ -377,25 +400,33 @@ async fn classify_locked(state: &mut WorkerState, image_b64: &str) -> Result<Str
 
 impl OcrWorker {
     /// Start loading the OCR model in the background so the first CAPTCHA is fast.
-    pub fn prewarm(&self, config: &Value) {
+    pub fn prewarm(&self, config: &Value, profile: &str) {
         if self.prewarm_started.swap(true, Ordering::SeqCst) {
             return;
         }
         let inner = self.inner.clone();
         let cfg = config.clone();
+        let profile = profile.to_string();
         tokio::spawn(async move {
             let mut guard = inner.lock().await;
-            let _ = ensure_ready_locked(&mut guard, &cfg).await;
+            let _ = ensure_ready_locked(&mut guard, &cfg, &profile).await;
         });
     }
 
-    /// Pass the canvas PNG directly to Python without a base64 round trip. Returns the raw OCR text (may be empty/invalid).
-    pub async fn recognize(&self, config: &Value, image_b64: &str) -> Result<String> {
+    /// Pass the canvas PNG directly to Python without a base64 round trip.
+    /// Returns the raw OCR text (may be empty/invalid for the caller's profile).
+    pub async fn recognize(
+        &self,
+        config: &Value,
+        profile: &str,
+        image_b64: &str,
+        white_bg: bool,
+    ) -> Result<String> {
         let mut guard = self.inner.lock().await;
-        ensure_ready_locked(&mut guard, config).await?;
+        ensure_ready_locked(&mut guard, config, profile).await?;
         match tokio::time::timeout(
             CONST_CLASSIFY_TIMEOUT,
-            classify_locked(&mut guard, image_b64),
+            classify_locked(&mut guard, config, profile, image_b64, white_bg),
         )
         .await
         {

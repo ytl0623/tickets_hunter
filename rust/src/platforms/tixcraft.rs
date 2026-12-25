@@ -20,10 +20,11 @@ use url::Url;
 
 use crate::cdp_common::{
     asyncio_sleep_with_pause_check, check_and_handle_pause, nodriver_check_checkbox_enhanced,
-    nodriver_current_url, send_discord_notification, send_telegram_notification, CdpTab,
-    CONST_NATIVE_INPUT_SETTER_JS,
+    nodriver_current_url, nodriver_press_button, send_discord_notification,
+    send_telegram_notification, write_question_to_file, CdpTab, CONST_NATIVE_INPUT_SETTER_JS,
 };
 use crate::ocr_client::OcrWorker;
+use crate::settings::CONST_MAXBOT_ANSWER_ONLINE_FILE;
 use crate::util;
 
 const CONST_TIXCRAFT_CAPTCHA_IMAGE_ID: &str = "TicketForm_verifyCode-image";
@@ -45,6 +46,39 @@ const CONST_TIXCRAFT_OCR_RELOAD_AFTER_FAILS: usize = 3;
 const CONST_TIXCRAFT_OCR_CANVAS_WAIT: Duration = Duration::from_secs(3);
 const CONST_TIXCRAFT_OCR_RELOAD_WAIT: Duration = Duration::from_millis(2500);
 const CONST_TIXCRAFT_CAPTCHA_SUBMIT_GUARD_SEC: f64 = 1.5;
+const CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC: f64 = 3.0;
+
+// Keywords that identify serial-number / membership-code / promo-code style
+// verify prompts -- i.e. prompts the discount_code setting can actually answer.
+// Used as a guard for the discount_code fallback in nodriver_tixcraft_input_check_code
+// to avoid wasting an attempt on unrelated questions (math, common knowledge, etc.).
+const SERIAL_CODE_QUESTION_KEYWORDS: &[&str] = &[
+    "會員",
+    "会员",
+    "序號",
+    "序号",
+    "編號",
+    "编号",
+    "員編",
+    "会員番号",
+    "シリアル",
+    "회원",
+    "멤버십",
+    "membership",
+    "member id",
+    "member no",
+    "serial",
+    "weverse",
+    "優惠碼",
+    "优惠码",
+    "折扣碼",
+    "折扣码",
+    "兌換碼",
+    "兑换码",
+    "promo",
+    "discount",
+    "coupon",
+];
 
 const SOLD_OUT_KEYWORDS: &[&str] = &[
     "選購一空",
@@ -168,6 +202,14 @@ pub struct TixcraftState {
     manual_captcha_prompted_url: String,
     ocr_completed_url: String,
     ocr_manual_fallback_url: String,
+    tm_phase: String,
+    tm_area_url: String,
+    tm_retry_count: usize,
+    tm_date_clicked_url: String,
+    tm_last_reload_at: Option<Instant>,
+    verify_fail_list: Vec<String>,
+    verify_ready_wait: Option<(i64, Instant)>,
+    verify_last_question: String,
     ocr: OcrWorker,
     shared_alerts: Arc<Mutex<AlertSharedState>>,
 }
@@ -197,6 +239,14 @@ impl Default for TixcraftState {
             manual_captcha_prompted_url: String::new(),
             ocr_completed_url: String::new(),
             ocr_manual_fallback_url: String::new(),
+            tm_phase: "area_select".to_string(),
+            tm_area_url: String::new(),
+            tm_retry_count: 0,
+            tm_date_clicked_url: String::new(),
+            tm_last_reload_at: None,
+            verify_fail_list: Vec::new(),
+            verify_ready_wait: None,
+            verify_last_question: String::new(),
             ocr: OcrWorker::default(),
             shared_alerts: Arc::new(Mutex::new(AlertSharedState::default())),
         }
@@ -206,7 +256,7 @@ impl Default for TixcraftState {
 impl TixcraftState {
     /// Load the local ddddocr model in the background during startup.
     pub fn prewarm_ocr(&self, config: &Value) {
-        self.ocr.prewarm(config);
+        self.ocr.prewarm(config, "tixcraft");
     }
 }
 
@@ -220,6 +270,349 @@ fn now_epoch_f64() -> f64 {
 fn should_leave_dialog_to_user(url: &str) -> bool {
     let lower = url.to_lowercase();
     lower.contains("/ticket/checkout") || lower.contains("/ticket/order")
+}
+
+/// Return true when a `/ticket/verify/` prompt asks for a member/serial/promo code.
+pub fn is_serial_code_question(question_text: &str) -> bool {
+    if question_text.is_empty() {
+        return false;
+    }
+    let lower = question_text.to_lowercase();
+    SERIAL_CODE_QUESTION_KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(&kw.to_lowercase()))
+}
+
+/// Stage 7/8: Fill and submit a TixCraft verification form (`/ticket/verify/`).
+/// Mirrors `src/platforms/tixcraft.py::nodriver_fill_verify_form`.
+#[allow(clippy::too_many_arguments)]
+async fn nodriver_fill_verify_form(
+    tab: &CdpTab,
+    config: &Value,
+    inferred_answer_string: &str,
+    input_text_css: &str,
+    next_step_button_css: &str,
+    submit_by_enter: bool,
+    check_input_interval_sec: f64,
+    state: &mut TixcraftState,
+) -> bool {
+    let debug = util::create_debug_logger(Some(config));
+    let selector_js = serde_json::to_string(input_text_css).unwrap_or_else(|_| "\"\"".to_string());
+
+    let probe_js = format!(
+        r#"(() => {{
+            const input = document.querySelector({selector});
+            if (input) {{
+                const form = input.closest("form");
+                const $ = window.jQuery;
+                const events = (form && $ && $._data) ? ($._data(form, "events") || {{}}) : {{}};
+                return {{
+                    exists: true,
+                    value: input.value || "",
+                    ready: document.readyState === "complete" || !!events.submit,
+                    page: Math.round(performance.timeOrigin || 0)
+                }};
+            }}
+            return {{ exists: false, value: "", ready: false, page: 0 }};
+        }})()"#,
+        selector = selector_js
+    );
+
+    let Ok(input_info) = tab
+        .evaluate_with_timeout(&probe_js, Duration::from_secs(2))
+        .await
+    else {
+        return false;
+    };
+
+    if !input_info
+        .get("exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        debug.log(&format!(
+            "[VERIFY FORM] Input field not found: {}",
+            input_text_css
+        ));
+        return false;
+    }
+
+    // TixCraft binds the ajax submit handler on jQuery ready. Submitting before
+    // that posts natively and reloads the page without an alert while marking the
+    // answer in verify_fail_list. Cap the wait per document (timeOrigin).
+    let is_ready = input_info
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !inferred_answer_string.is_empty() && !is_ready {
+        let page_id = input_info.get("page").and_then(Value::as_i64).unwrap_or(0);
+        let wait_started = match state.verify_ready_wait {
+            Some((prev_page, ts)) if prev_page == page_id => ts,
+            _ => {
+                let now = Instant::now();
+                state.verify_ready_wait = Some((page_id, now));
+                now
+            }
+        };
+        if wait_started.elapsed().as_secs_f64() < CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC {
+            debug.log("[VERIFY FORM] Page still loading, waiting before submit");
+            let wait_sec = 0.05_f64.min(check_input_interval_sec.max(0.01));
+            let _ = asyncio_sleep_with_pause_check(Duration::from_secs_f64(wait_sec)).await;
+            return false;
+        }
+        debug.log(&format!(
+            "[VERIFY FORM] Submit handler not detected after {:.0}s, submitting anyway",
+            CONST_TIXCRAFT_VERIFY_READY_WAIT_SEC
+        ));
+    } else {
+        state.verify_ready_wait = None;
+    }
+
+    let inputed_value = input_info
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    debug.log(&format!(
+        "[VERIFY FORM] Current input value: '{}', answer to fill: '{}'",
+        inputed_value, inferred_answer_string
+    ));
+
+    if !inferred_answer_string.is_empty() {
+        if inputed_value != inferred_answer_string {
+            let answer_js =
+                serde_json::to_string(inferred_answer_string).unwrap_or_else(|_| "\"\"".to_string());
+            let fill_js = format!(
+                r#"(() => {{
+                    {setter}
+                    const input = document.querySelector({selector});
+                    if (!input || input.disabled) return false;
+                    return setNativeInputValue(input, {answer});
+                }})()"#,
+                setter = CONST_NATIVE_INPUT_SETTER_JS,
+                selector = selector_js,
+                answer = answer_js
+            );
+            let filled_ok = tab
+                .evaluate_with_timeout(&fill_js, Duration::from_secs(2))
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !filled_ok {
+                debug.log(
+                    "[VERIFY FORM] Native input setter did not confirm value, skipping submit",
+                );
+                return false;
+            }
+            debug.log(&format!(
+                "[VERIFY FORM] Filled answer: {}",
+                inferred_answer_string
+            ));
+        }
+
+        let pre_submit_url = tab.cached_url();
+        let mut is_button_clicked = false;
+
+        if submit_by_enter {
+            let enter_js = format!(
+                r#"(() => {{
+                    const input = document.querySelector({selector});
+                    if (!input) return false;
+                    const event = new KeyboardEvent('keydown', {{
+                        key: 'Enter',
+                        code: 'Enter',
+                        keyCode: 13,
+                        which: 13,
+                        bubbles: true
+                    }});
+                    input.dispatchEvent(event);
+                    const form = input.closest('form');
+                    if (form) form.submit();
+                    return true;
+                }})()"#,
+                selector = selector_js
+            );
+            is_button_clicked = tab
+                .evaluate_with_timeout(&enter_js, Duration::from_secs(2))
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_button_clicked {
+                debug.log("[VERIFY FORM] Submitted by Enter key");
+            }
+        } else if !next_step_button_css.is_empty() {
+            if nodriver_press_button(tab, next_step_button_css).await {
+                is_button_clicked = true;
+                debug.log(&format!(
+                    "[VERIFY FORM] Clicked submit button: {}",
+                    next_step_button_css
+                ));
+            }
+        }
+
+        if is_button_clicked {
+            state.verify_ready_wait = None;
+            if !state
+                .verify_fail_list
+                .iter()
+                .any(|x| x == inferred_answer_string)
+            {
+                state
+                    .verify_fail_list
+                    .push(inferred_answer_string.to_string());
+            }
+            debug.log(&format!(
+                "[VERIFY FORM] Answer sent, attempt #{}",
+                state.verify_fail_list.len()
+            ));
+
+            // Stage 8: exit immediately on URL transition instead of a blind 300ms sleep
+            for _ in 0..5 {
+                if asyncio_sleep_with_pause_check(Duration::from_millis(50)).await {
+                    break;
+                }
+                let mut cur_url = tab.cached_url();
+                if cur_url.is_empty() || cur_url == pre_submit_url {
+                    if let Ok(Value::String(href)) = tab
+                        .evaluate_with_timeout("window.location.href", Duration::from_millis(250))
+                        .await
+                    {
+                        if !href.is_empty() {
+                            tab.set_cached_url(&href);
+                            cur_url = href;
+                        }
+                    }
+                }
+                if !pre_submit_url.is_empty() && !cur_url.is_empty() && cur_url != pre_submit_url {
+                    state.chained_next_url = cur_url;
+                    break;
+                }
+            }
+            return true;
+        }
+    } else if inputed_value.is_empty() {
+        let focus_js = format!(
+            r#"(() => {{
+                const input = document.querySelector({selector});
+                if (input && document.activeElement !== input) {{
+                    input.focus();
+                    return true;
+                }}
+                return false;
+            }})()"#,
+            selector = selector_js
+        );
+        let _ = tab
+            .evaluate_with_timeout(&focus_js, Duration::from_secs(1))
+            .await;
+        let _ = asyncio_sleep_with_pause_check(Duration::from_secs_f64(
+            check_input_interval_sec.max(0.05),
+        ))
+        .await;
+        debug.log("[VERIFY FORM] No answer, focused input field");
+    }
+
+    false
+}
+
+/// Stage 7/8: Read `.zone-verify` prompt, resolve candidate answer, and submit checkCode.
+/// Mirrors `src/platforms/tixcraft.py::nodriver_tixcraft_input_check_code`.
+async fn nodriver_tixcraft_input_check_code(
+    tab: &CdpTab,
+    config: &Value,
+    state: &mut TixcraftState,
+    question_selector: &str,
+) -> bool {
+    let debug = util::create_debug_logger(Some(config));
+    let sel_js = serde_json::to_string(question_selector).unwrap_or_else(|_| "\"\"".to_string());
+    let read_js = format!(
+        r#"(() => {{
+            const el = document.querySelector({selector});
+            if (!el) return "";
+            return (el.innerText || el.textContent || "").trim();
+        }})()"#,
+        selector = sel_js
+    );
+
+    let question_text = tab
+        .evaluate_with_timeout(&read_js, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+
+    if question_text.is_empty() {
+        return false;
+    }
+
+    if state.verify_last_question != question_text {
+        write_question_to_file(&question_text);
+        state.verify_last_question = question_text.clone();
+    }
+
+    // Priority 1: user_guess_string + MAXBOT_ONLINE_ANSWER.txt
+    let mut answer_list =
+        util::get_answer_list_from_user_guess_string(config, CONST_MAXBOT_ANSWER_ONLINE_FILE);
+
+    // Priority 2: auto_guess_options (rule-based question / option inference)
+    if answer_list.is_empty() {
+        let auto_guess = config
+            .get("advanced")
+            .and_then(|a| a.get("auto_guess_options"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if auto_guess {
+            answer_list = util::guess_tixcraft_question(&question_text, Some(config));
+        }
+    }
+
+    // Priority 3: discount_code fallback only for member/serial/promo-code prompts
+    if answer_list.is_empty() {
+        let discount_code = config
+            .get("advanced")
+            .and_then(|a| a.get("discount_code"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !discount_code.is_empty() && is_serial_code_question(&question_text) {
+            debug.log("[VERIFY] Using discount_code as serial-code fallback answer");
+            answer_list.push(discount_code.to_string());
+        }
+    }
+
+    let inferred_answer = answer_list
+        .iter()
+        .find(|item| !state.verify_fail_list.iter().any(|failed| failed == *item))
+        .cloned()
+        .unwrap_or_default();
+
+    debug.log(&format!(
+        "[VERIFY] inferred_answer='{}', candidates={:?}",
+        inferred_answer, answer_list
+    ));
+
+    nodriver_fill_verify_form(
+        tab,
+        config,
+        &inferred_answer,
+        "input[name='checkCode']",
+        "button.btn.btn-primary",
+        false,
+        0.2,
+        state,
+    )
+    .await
+}
+
+/// Stage 7/8: TixCraft `/ticket/verify/` verification entry point.
+/// Mirrors `src/platforms/tixcraft.py::nodriver_tixcraft_verify`.
+pub async fn nodriver_tixcraft_verify(
+    tab: &CdpTab,
+    config: &Value,
+    state: &mut TixcraftState,
+) -> bool {
+    nodriver_tixcraft_input_check_code(tab, config, state, ".zone-verify").await
 }
 
 fn is_page_reload_enabled(config: &Value, debug: &util::DebugLogger, tag: &str) -> bool {
@@ -1015,13 +1408,20 @@ pub async fn nodriver_tixcraft_area_auto_select(
     }
 }
 
+#[derive(Clone)]
+struct TicketChoice {
+    id: Option<String>,
+    index: usize,
+    name_html: String,
+}
+
 async fn assign_ticket_number_select(
     tab: &CdpTab,
     config: &Value,
     debug: &util::DebugLogger,
-) -> (bool, Option<String>) {
+) -> Option<(bool, TicketChoice)> {
     if check_and_handle_pause() {
-        return (false, None);
+        return None;
     }
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1044,17 +1444,17 @@ async fn assign_ticket_number_select(
         ))
         .await
         {
-            return (false, None);
+            return None;
         }
     }
 
     if selects_meta.is_empty() {
-        return (false, None);
+        return None;
     }
 
     #[derive(Clone)]
     struct TicketType {
-        id: Option<String>,
+        choice: TicketChoice,
         name: String,
         value: String,
     }
@@ -1105,12 +1505,17 @@ async fn assign_ticket_number_select(
             .and_then(Value::as_str)
             .unwrap_or("0")
             .to_string();
-        valid_types.push(TicketType { id, name, value });
+        let choice = TicketChoice {
+            id,
+            index: item.get("index")?.as_u64()? as usize,
+            name_html: name_html.to_owned(),
+        };
+        valid_types.push(TicketType { choice, name, value });
     }
 
     if valid_types.is_empty() {
         debug.log("[TICKET SELECT] Warning: All ticket types are sold out or disabled");
-        return (false, None);
+        return None;
     }
 
     let area_keyword = config
@@ -1154,14 +1559,12 @@ async fn assign_ticket_number_select(
 
     if matched.is_none() {
         if !area_keywords.is_empty() && !area_auto_fallback {
-            return (false, None);
+            return None;
         }
         matched = util::get_target_item_from_matched_list(&valid_types, auto_select_mode).cloned();
     }
 
-    let Some(chosen) = matched else {
-        return (false, None);
-    };
+    let chosen = matched?;
 
     let target_num = config
         .get("ticket_number")
@@ -1179,18 +1582,20 @@ async fn assign_ticket_number_select(
         .map(|cur| cur == target_num || (allow_less && cur > 0 && cur < target_num))
         .unwrap_or(false);
 
-    (already_set, chosen.id)
+    Some((already_set, chosen.choice))
 }
 
 async fn fill_agree_and_probe_captcha(
     tab: &CdpTab,
-    select_id: Option<&str>,
+    choice: Option<&TicketChoice>,
     ticket_number: u64,
     allow_less_tickets: bool,
     need_fill: bool,
     capture_image: bool,
 ) -> Option<AtomicTicketProbe> {
-    let select_id_js = serde_json::to_string(select_id.unwrap_or("")).ok()?;
+    let select_id_js = serde_json::to_string(choice.and_then(|c| c.id.as_deref()).unwrap_or("")).ok()?;
+    let select_index = choice.map(|c| c.index).unwrap_or(0);
+    let name_html = serde_json::to_string(choice.map(|c| c.name_html.as_str()).unwrap_or("")).ok()?;
     let ticket_num_js = serde_json::to_string(&ticket_number.to_string()).ok()?;
     let img_id_js = serde_json::to_string(CONST_TIXCRAFT_CAPTCHA_IMAGE_ID).ok()?;
     let input_sel_js = serde_json::to_string(CONST_TIXCRAFT_CAPTCHA_INPUT_SELECTOR).ok()?;
@@ -1206,9 +1611,13 @@ async fn fill_agree_and_probe_captcha(
 
             let ticketFilled = !needFill;
             if (needFill) {{
-                const select = selectId
-                    ? document.getElementById(selectId)
-                    : (document.querySelector('.mobile-select') || document.querySelector('select[id*="TicketForm_ticketPrice_"]'));
+                let selects = document.querySelectorAll('.mobile-select');
+                if (!selects.length) selects = document.querySelectorAll('select[id*="TicketForm_ticketPrice_"]');
+                const select = selects[{select_index}];
+                const row = select?.closest('tr');
+                const name = row?.querySelector('h4') || row?.querySelector('td.fcBlue');
+                if (!select || select.disabled || (selectId && select.id !== selectId) ||
+                    (name?.outerHTML || '') !== {name_html}) return null;
                 if (select) {{
                     const targetOpt = Array.from(select.options).find((opt) => (
                         opt.value === targetStr &&
@@ -1837,7 +2246,8 @@ async fn nodriver_tixcraft_auto_ocr(
     };
     let ocr_started = Instant::now();
     let ocr_answer = if let Some(b64) = data_url.strip_prefix("data:image/png;base64,") {
-        match state.ocr.recognize(config, b64).await {
+        let result = state.ocr.recognize(config, "tixcraft", b64, false).await;
+        match result {
             Ok(text) => Some(text),
             Err(exc) => {
                 debug.log(&format!(
@@ -2263,11 +2673,14 @@ pub async fn nodriver_tixcraft_ticket_main(
         return;
     }
 
-    let (mut assigned, select_id) = assign_ticket_number_select(tab, config, &debug).await;
+    // 無相符票種時不能改填第一列，亦不得進入後續表單流程。
+    let Some((mut assigned, choice)) = assign_ticket_number_select(tab, config, &debug).await else {
+        return;
+    };
     let need_fill = !assigned;
     let probe = fill_agree_and_probe_captcha(
         tab,
-        select_id.as_deref(),
+        Some(&choice),
         ticket_number,
         allow_less,
         need_fill,
@@ -2378,6 +2791,422 @@ fn spawn_global_alert_handler(tab: CdpTab, config: Value, shared: Arc<Mutex<Aler
     });
 }
 
+fn is_ticketmaster_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h.contains("ticketmaster"))
+}
+
+/// Stage 4: Ticketmaster SG/PH date selection (`#gameList tbody tr`).
+pub async fn nodriver_ticketmaster_date_auto_select(
+    tab: &CdpTab,
+    url: &str,
+    config: &Value,
+    state: &mut TixcraftState,
+) -> bool {
+    if check_and_handle_pause() {
+        return false;
+    }
+    if state.tm_date_clicked_url == url {
+        return false;
+    }
+    let debug = util::create_debug_logger(Some(config));
+    let js = r#"(() => {
+        const rows = Array.from(document.querySelectorAll('#gameList tbody tr'));
+        return {
+            ready: document.readyState === 'complete' && !!document.querySelector('#gameList'),
+            rows: rows.map((r, i) => ({
+                index: i,
+                text: (r.innerText || r.textContent || '').replace(/\s+/g, ' ').trim(),
+                hasAction: !!(r.querySelector('a,button') || r.querySelector('[data-href]')),
+            })),
+        };
+    })()"#;
+    let Ok(snap) = tab.evaluate_with_timeout(js, Duration::from_secs(2)).await else {
+        return false;
+    };
+    let rows = snap["rows"].as_array().cloned().unwrap_or_default();
+    let list_ready = snap["ready"] == true;
+    if rows.is_empty() && !list_ready {
+        return false;
+    }
+    let pass_sold_out = config["tixcraft"]["pass_date_is_sold_out"]
+        .as_bool()
+        .unwrap_or(false);
+    let mut eligible: Vec<(usize, String)> = Vec::new();
+    for item in &rows {
+        let Some(index) = item["index"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let text = item["text"].as_str().unwrap_or("").trim().to_string();
+        if text.is_empty() || item["hasAction"] != true {
+            continue;
+        }
+        let lower = text.to_lowercase();
+        let has_find = lower.contains("find tickets") || lower.contains("see tickets");
+        if !has_find {
+            continue;
+        }
+        if pass_sold_out && (lower.contains("sold out") || lower.contains("no tickets available")) {
+            continue;
+        }
+        if util::reset_row_text_if_match_keyword_exclude(config, &text) {
+            continue;
+        }
+        eligible.push((index, text));
+    }
+
+    if eligible.is_empty() {
+        let auto_reload = config["tixcraft"]["auto_reload_coming_soon_page"]
+            .as_bool()
+            .unwrap_or(false);
+        if auto_reload && is_page_reload_enabled(config, &debug, "TICKETMASTER DATE") {
+            let interval = util::get_reload_interval(config, 1.0);
+            if interval.is_finite() && interval > 0.0 {
+                let due = state
+                    .tm_last_reload_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs_f64(interval.clamp(0.2, 86400.0)));
+                if due && !check_and_handle_pause() {
+                    state.tm_last_reload_at = Some(Instant::now());
+                    let _ = tab.reload().await;
+                }
+            }
+        }
+        return false;
+    }
+
+    let date_keyword = config["date_auto_select"]["date_keyword"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    let date_auto_fallback = config["date_auto_fallback"].as_bool().unwrap_or(false);
+    let mode = config["date_auto_select"]["mode"]
+        .as_str()
+        .unwrap_or("from top to bottom");
+
+    let mut matched: Vec<(usize, String)> = Vec::new();
+    if date_keyword.is_empty() {
+        matched = eligible;
+    } else {
+        let mut groups = util::parse_keyword_string_to_array(date_keyword);
+        if groups.is_empty() {
+            groups.push(date_keyword.to_string());
+        }
+        for term in &groups {
+            matched = eligible
+                .iter()
+                .filter(|(_, text)| util::is_text_match_keyword(term, text))
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                break;
+            }
+        }
+        if matched.is_empty() && date_auto_fallback {
+            matched = eligible;
+        }
+    }
+
+    let Some(pick) = util::get_target_item_from_matched_list(&matched, mode) else {
+        return false;
+    };
+    let click_js = format!(
+        r#"(() => {{
+        const row = document.querySelectorAll('#gameList tbody tr')[{idx}];
+        if (!row) return false;
+        const target = row.querySelector('a, button');
+        if (target && !target.disabled) {{
+            target.click();
+            return true;
+        }}
+        const dh = row.querySelector('[data-href]')?.getAttribute('data-href');
+        if (dh) {{
+            location.href = dh;
+            return true;
+        }}
+        return false;
+    }})()"#,
+        idx = pick.0
+    );
+    if tab
+        .evaluate_with_timeout(&click_js, Duration::from_secs(2))
+        .await
+        .ok()
+        == Some(Value::Bool(true))
+    {
+        state.tm_date_clicked_url = url.to_string();
+        debug.log(&format!("[TICKETMASTER DATE] Clicked date row {}", pick.0));
+        return true;
+    }
+    false
+}
+
+/// Extract Ticketmaster SG/PH `zone_info` items `(zone_id, display_text)` from JSON.
+fn collect_ticketmaster_zones(zone_val: &Value, config: &Value) -> Vec<(String, String)> {
+    let mut raw_entries: Vec<(Option<String>, &Value)> = Vec::new();
+    if let Some(obj) = zone_val.as_object() {
+        for (k, v) in obj {
+            raw_entries.push((Some(k.clone()), v));
+        }
+    } else if let Some(arr) = zone_val.as_array() {
+        for item in arr {
+            if let Some(pair) = item.as_array() {
+                if pair.len() >= 2 {
+                    raw_entries.push((pair[0].as_str().map(String::from), &pair[1]));
+                }
+            } else if item.is_object() {
+                let zid = ["sectionCode", "id", "zoneId", "areaNo"]
+                    .iter()
+                    .find_map(|k| item.get(*k).and_then(Value::as_str))
+                    .map(String::from);
+                raw_entries.push((zid, item));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (maybe_id, data) in raw_entries {
+        let Some(obj) = data.as_object() else {
+            continue;
+        };
+        let zone_id = maybe_id.or_else(|| {
+            ["sectionCode", "id", "zoneId", "areaNo"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_str))
+                .map(String::from)
+        });
+        let Some(zone_id) = zone_id.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if obj.get("areaStatus").and_then(Value::as_str) == Some("UNAVAILABLE") {
+            continue;
+        }
+        let group_name = obj.get("groupName").and_then(Value::as_str).unwrap_or("");
+        let description = obj.get("description").and_then(Value::as_str).unwrap_or("");
+        let ticket_price = obj
+            .get("price")
+            .and_then(Value::as_array)
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("ticketPrice"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+        let row_text = format!("{group_name} {description} {ticket_price}")
+            .trim()
+            .to_string();
+        if row_text.is_empty() {
+            continue;
+        }
+        if util::reset_row_text_if_match_keyword_exclude(config, &row_text) {
+            continue;
+        }
+        out.push((zone_id, row_text));
+    }
+    out
+}
+
+/// Stage 5 & 6: Ticketmaster SG/PH AJAX area selection + same-page ticket number assignment.
+pub async fn nodriver_ticketmaster_area_and_ticket(
+    tab: &CdpTab,
+    url: &str,
+    config: &Value,
+    state: &mut TixcraftState,
+) -> bool {
+    if check_and_handle_pause() {
+        return false;
+    }
+    let debug = util::create_debug_logger(Some(config));
+    if state.tm_area_url != url {
+        state.tm_area_url = url.to_string();
+        state.tm_phase = "area_select".to_string();
+        state.tm_retry_count = 0;
+    }
+
+    if state.tm_phase == "area_select" {
+        let parse_js = r#"(() => {
+            if (typeof zone !== 'undefined' && zone) {
+                try { return JSON.parse(JSON.stringify(zone)); } catch (_) {}
+            }
+            const el = document.getElementById('mapSelectArea');
+            if (!el) return null;
+            const html = el.innerHTML || '';
+            const tagStart = 'var zone =';
+            const tagEnd = 'fieldImageType';
+            if (html.includes(tagStart) && html.includes(tagEnd)) {
+                const raw = html.split(tagStart)[1].split(tagEnd)[0].trim().replace(/[,;\n]+$/, '');
+                try { return JSON.parse(raw); } catch (_) {}
+            }
+            const m = html.match(/var\s+zone\s*=\s*(\{[\s\S]*?\})\s*;/);
+            if (m) {
+                try { return JSON.parse(m[1]); } catch (_) {}
+            }
+            return null;
+        })()"#;
+        let Ok(zone_val) = tab.evaluate_with_timeout(parse_js, Duration::from_secs(2)).await else {
+            state.tm_retry_count += 1;
+            return false;
+        };
+        if zone_val.is_null() {
+            state.tm_retry_count += 1;
+            return false;
+        }
+
+        let eligible = collect_ticketmaster_zones(&zone_val, config);
+        let area_keyword = config["area_auto_select"]["area_keyword"]
+            .as_str()
+            .unwrap_or("")
+            .trim();
+        let area_auto_fallback = config["area_auto_fallback"].as_bool().unwrap_or(false);
+        let mode = config["area_auto_select"]["mode"]
+            .as_str()
+            .unwrap_or("from top to bottom");
+
+        let mut matched: Vec<(String, String)> = Vec::new();
+        if area_keyword.is_empty() {
+            matched = eligible;
+        } else {
+            let mut groups = util::parse_keyword_string_to_array(area_keyword);
+            if groups.is_empty() {
+                groups.push(area_keyword.to_string());
+            }
+            for term in &groups {
+                matched = eligible
+                    .iter()
+                    .filter(|(_, text)| util::is_text_match_keyword(term, text))
+                    .cloned()
+                    .collect();
+                if !matched.is_empty() {
+                    break;
+                }
+            }
+            if matched.is_empty() && area_auto_fallback {
+                matched = eligible;
+            }
+        }
+
+        let Some((target_area, _)) = util::get_target_item_from_matched_list(&matched, mode) else {
+            if !area_keyword.is_empty() && is_page_reload_enabled(config, &debug, "TICKETMASTER AREA") {
+                let interval = util::get_reload_interval(config, 1.0);
+                if interval.is_finite() && interval > 0.0 {
+                    let due = state
+                        .tm_last_reload_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs_f64(interval.clamp(0.2, 86400.0)));
+                    if due && !check_and_handle_pause() {
+                        state.tm_last_reload_at = Some(Instant::now());
+                        let _ = tab.reload().await;
+                    }
+                }
+            }
+            return false;
+        };
+
+        let call_js = format!(
+            r#"(() => {{
+            if (typeof areaTicket === 'function') {{
+                areaTicket({target}, 'map');
+                return true;
+            }}
+            return false;
+        }})()"#,
+            target = json!(target_area)
+        );
+        if tab
+            .evaluate_with_timeout(&call_js, Duration::from_secs(2))
+            .await
+            .ok()
+            == Some(Value::Bool(true))
+        {
+            debug.log(&format!("[TICKETMASTER AREA] Selected zone: {target_area}"));
+            state.tm_phase = "wait_ticket".to_string();
+            state.tm_retry_count = 0;
+        } else {
+            return false;
+        }
+    }
+
+    if state.tm_phase == "wait_ticket" {
+        let ticket_number = config["ticket_number"].as_u64().unwrap_or(1);
+        let allow_less = config["tixcraft"]["allow_less_tickets"]
+            .as_bool()
+            .unwrap_or(false);
+        let qty_js = format!(
+            r#"(() => {{
+            const table = document.getElementById('ticketPriceList');
+            if (!table) return {{ success: false, reason: 'no_list' }};
+            const selectEl = table.querySelector('select');
+            if (!selectEl || selectEl.disabled) return {{ success: false, reason: 'no_select' }};
+            const targetStr = String({target});
+            const targetNum = {target};
+            const allowLess = {allow_less};
+            let pickedIdx = -1;
+            for (let i = 0; i < selectEl.options.length; i++) {{
+                const opt = selectEl.options[i];
+                if (!opt.disabled && (opt.text.trim() === targetStr || opt.value.trim() === targetStr)) {{
+                    pickedIdx = i;
+                    break;
+                }}
+            }}
+            if (pickedIdx < 0 && allowLess) {{
+                let maxVal = 0;
+                for (let i = 0; i < selectEl.options.length; i++) {{
+                    const opt = selectEl.options[i];
+                    const v = parseInt(opt.value || opt.text, 10);
+                    if (!opt.disabled && !isNaN(v) && v > 0 && v < targetNum && v > maxVal) {{
+                        maxVal = v;
+                        pickedIdx = i;
+                    }}
+                }}
+            }}
+            if (pickedIdx < 0) return {{ success: false, reason: 'no_option' }};
+            selectEl.selectedIndex = pickedIdx;
+            selectEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            const autoBtn = document.getElementById('autoMode');
+            let autoClicked = false;
+            if (autoBtn && !autoBtn.disabled) {{
+                autoBtn.click();
+                autoClicked = true;
+            }}
+            return {{ success: true, autoClicked }};
+        }})()"#,
+            target = ticket_number,
+            allow_less = allow_less
+        );
+        if let Ok(res) = tab.evaluate_with_timeout(&qty_js, Duration::from_secs(2)).await {
+            if res["success"] == true {
+                debug.log(&format!(
+                    "[TICKETMASTER TICKET] Quantity set (autoMode clicked: {})",
+                    res["autoClicked"] == true
+                ));
+                state.tm_phase = "done".to_string();
+                state.tm_retry_count = 0;
+                return true;
+            }
+        }
+        state.tm_retry_count += 1;
+        if state.tm_retry_count >= 30 {
+            state.tm_phase = "area_select".to_string();
+            state.tm_retry_count = 0;
+            if is_page_reload_enabled(config, &debug, "TICKETMASTER TICKET") {
+                let interval = util::get_reload_interval(config, 1.0);
+                if interval.is_finite() && interval > 0.0 {
+                    let due = state
+                        .tm_last_reload_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs_f64(interval.clamp(0.2, 86400.0)));
+                    if due && !check_and_handle_pause() {
+                        state.tm_last_reload_at = Some(Instant::now());
+                        let _ = tab.reload().await;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Top-level TixCraft dispatcher (called by the main loop on every tick).
 /// Returns `true` when checkout is detected (first time on checkout page).
 pub async fn nodriver_tixcraft_main(
@@ -2442,8 +3271,9 @@ pub async fn nodriver_tixcraft_main(
     }
 
     // Stage 3 -> Stage 4 chain
+    let is_ticketmaster = is_ticketmaster_url(&url);
     let mut is_redirected = false;
-    if url.contains("/activity/detail/") && !url.contains("ticketmaster") {
+    if url.contains("/activity/detail/") && !is_ticketmaster {
         state.start_time = Some(Instant::now());
         is_redirected = nodriver_tixcraft_redirect(tab, &url, state).await;
         if is_redirected && !check_and_handle_pause() {
@@ -2456,8 +3286,29 @@ pub async fn nodriver_tixcraft_main(
         }
     }
 
+    // Stage 4: Ticketmaster SG/PH date page
+    if is_ticketmaster
+        && (url.contains("/artist/")
+            || url.contains("/activity/game/")
+            || url.contains("/activity/detail/"))
+    {
+        if state.start_time.is_none() {
+            state.start_time = Some(Instant::now());
+        }
+        let date_enabled = config
+            .get("date_auto_select")
+            .and_then(|d| d.get("enable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if date_enabled {
+            nodriver_ticketmaster_date_auto_select(tab, &url, config, state).await;
+        }
+    } else if !is_ticketmaster || (!url.contains("/artist/") && !url.contains("/activity/")) {
+        state.tm_date_clicked_url.clear();
+    }
+
     // Stage 4 -> Stage 5 chain
-    if url.contains("/activity/game/") && !url.contains("ticketmaster") {
+    if url.contains("/activity/game/") && !is_ticketmaster {
         if !is_redirected && state.start_time.is_none() {
             state.start_time = Some(Instant::now());
         }
@@ -2482,7 +3333,7 @@ pub async fn nodriver_tixcraft_main(
             .and_then(|a| a.get("enable"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if area_enabled && !url.contains("ticketmaster") {
+        if area_enabled && !is_ticketmaster {
             nodriver_tixcraft_area_auto_select(tab, &url, config, state).await;
             let chained = std::mem::take(&mut state.chained_next_url);
             if !chained.is_empty() && !check_and_handle_pause() {
@@ -2493,9 +3344,35 @@ pub async fn nodriver_tixcraft_main(
                 state.area_retry_count = 0;
                 let _ = asyncio_sleep_with_pause_check(Duration::from_secs(5)).await;
             }
+        } else if area_enabled && is_ticketmaster {
+            nodriver_ticketmaster_area_and_ticket(tab, &url, config, state).await;
         }
     } else {
         state.area_retry_count = 0;
+        if !state.tm_area_url.is_empty() {
+            state.tm_area_url.clear();
+            state.tm_phase = "area_select".to_string();
+            state.tm_retry_count = 0;
+        }
+    }
+
+    // Stage 7/9: Ticketmaster check-captcha page
+    if is_ticketmaster && url.contains("/ticket/check-captcha/") {
+        nodriver_check_checkbox_enhanced(tab, "#TicketForm_agree", Some(config)).await;
+        nodriver_tixcraft_ticket_main_ocr(tab, &url, config, state, None, &debug).await;
+    }
+
+    // Stage 7/8: Question / member serial code verification page (/ticket/verify/)
+    if url.contains("/ticket/verify/") {
+        nodriver_tixcraft_verify(tab, config, state).await;
+        let chained = std::mem::take(&mut state.chained_next_url);
+        if !chained.is_empty() && !check_and_handle_pause() {
+            url = chained;
+        }
+    } else {
+        state.verify_fail_list.clear();
+        state.verify_ready_wait = None;
+        state.verify_last_question.clear();
     }
 
     // Stage 6/7/9/10: Ticket page

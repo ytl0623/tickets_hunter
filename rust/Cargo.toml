@@ -2,7 +2,7 @@
 name = "tickets-hunter"
 version = "0.1.0"
 edition = "2021"
-description = "Rust rewrite of Tickets Hunter core engine, settings web server, CDP automation, and TixCraft platform"
+description = "Rust rewrite of Tickets Hunter core engine, settings web server, CDP automation, and native platform modules"
 license = "GPL-3.0-only"
 
 [lib]
@@ -16,6 +16,10 @@ path = "src/bin/tickets_hunter.rs"
 [[bin]]
 name = "tickets-hunter-settings"
 path = "src/bin/settings_server.rs"
+
+[features]
+default = []
+tixcraft-python-ocr = []
 
 [dependencies]
 anyhow = "1.0"

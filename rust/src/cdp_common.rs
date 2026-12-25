@@ -458,7 +458,7 @@ pub struct CdpBrowser {
 impl CdpBrowser {
     pub async fn start(config: &Value, mcp_connect_port: Option<u16>) -> Result<Self> {
         if let Some(port) = mcp_connect_port {
-            let (ws_url, target_id, url) = wait_for_page_target(port, Duration::from_secs(10)).await?;
+            let (ws_url, target_id, url) = wait_for_page_target(port, None, Duration::from_secs(10)).await?;
             let main_tab = CdpTab::connect(&ws_url, target_id, url).await?;
             return Ok(Self {
                 port,
@@ -506,7 +506,7 @@ impl CdpBrowser {
             .spawn()
             .with_context(|| format!("Failed to spawn Chrome at {}", chrome_path.display()))?;
 
-        let (ws_url, target_id, url) = wait_for_page_target(port, Duration::from_secs(15)).await?;
+        let (ws_url, target_id, url) = wait_for_page_target(port, None, Duration::from_secs(15)).await?;
         let main_tab = CdpTab::connect(&ws_url, target_id, url).await?;
 
         Ok(Self {
@@ -515,6 +515,14 @@ impl CdpBrowser {
             child: Some(child),
             _user_data_dir: Some(user_data_dir),
         })
+    }
+
+    pub async fn page_by_id(&self, id: &str) -> Result<CdpTab> {
+        if id == self.main_tab.target_id() && !self.main_tab.is_closed() {
+            return Ok(self.main_tab.clone());
+        }
+        let (ws, target, url) = wait_for_page_target(self.port, Some(id), Duration::from_secs(2)).await?;
+        CdpTab::connect(&ws, target, url).await
     }
 
     pub async fn stop(&mut self) {
@@ -543,7 +551,7 @@ fn pick_free_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-async fn wait_for_page_target(port: u16, timeout: Duration) -> Result<(String, String, String)> {
+async fn wait_for_page_target(port: u16, wanted: Option<&str>, timeout: Duration) -> Result<(String, String, String)> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .no_proxy()
@@ -555,6 +563,7 @@ async fn wait_for_page_target(port: u16, timeout: Duration) -> Result<(String, S
         if let Ok(resp) = client.get(&list_url).send().await {
             if let Ok(targets) = resp.json::<Vec<Value>>().await {
                 for t in targets {
+                    if wanted.is_some_and(|id| t["id"].as_str() != Some(id)) { continue; }
                     let is_page = t.get("type").and_then(Value::as_str) == Some("page");
                     if let (true, Some(ws)) = (
                         is_page,

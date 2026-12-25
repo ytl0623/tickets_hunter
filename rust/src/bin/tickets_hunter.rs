@@ -5,7 +5,7 @@
 //! - Chrome launch & native CDP WebSocket connection
 //! - Heartbeat writer & per-instance pause/stop file handling
 //! - `refresh_datetime` countdown gate
-//! - URL routing to platform modules (Phase 1: TixCraft family)
+//! - Host-based routing to native platform handlers
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,11 @@ use serde_json::Value;
 
 use tickets_hunter::cdp_common::{
     check_and_handle_pause, check_and_handle_quit, detect_cloudflare_challenge,
-    nodriver_current_url, resolve_config_path, write_last_url_to_file, CdpBrowser, CdpTab,
+    nodriver_current_url, resolve_config_path, send_discord_notification, send_telegram_notification,
+    write_last_url_to_file, CdpBrowser, CdpTab,
 };
+use tickets_hunter::platforms::native::{Native, Outcome};
+use tickets_hunter::platforms::router::{platform_for, start_url, Platform, TicketplusGuard};
 use tickets_hunter::platforms::tixcraft::{nodriver_tixcraft_main, TixcraftState};
 use tickets_hunter::settings::{
     cleanup_orphan_instance, get_default_config, migrate_config,
@@ -339,6 +342,18 @@ async fn apply_blocked_urls(tab: &CdpTab, config: &Value) {
     }
 }
 
+fn display_url(address: &str) -> String {
+    let Ok(mut url) = url::Url::parse(address) else { return String::new() };
+    if !matches!(url.scheme(), "https" | "http") {
+        return format!("{}:", url.scheme());
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
 async fn wait_for_stop() {
     while !check_and_handle_quit() {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -386,12 +401,11 @@ async fn main() -> Result<()> {
     let mut config_mtime = file_mtime(&config_path);
 
     let mut tixcraft_state = TixcraftState::default();
-    let ocr_enabled = config
-        .get("ocr_captcha")
-        .and_then(|o| o.get("enable"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    if ocr_enabled {
+    let homepage = start_url(&config);
+    #[cfg(feature = "tixcraft-python-ocr")]
+    if config["ocr_captcha"]["enable"].as_bool().unwrap_or(true)
+        && platform_for(&homepage) == Some(Platform::Tixcraft)
+    {
         tixcraft_state.prewarm_ocr(&config);
     }
 
@@ -410,7 +424,9 @@ async fn main() -> Result<()> {
         ));
     }
 
-    let tab = browser.main_tab.clone();
+    let mut tab = browser.main_tab.clone();
+    let mut native = Native::default();
+    let mut ticketplus = TicketplusGuard::default();
     if network_options(&config) != (false, false) {
         apply_blocked_urls(&tab, &config).await;
     }
@@ -436,12 +452,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    let homepage = config
-        .get("homepage")
-        .and_then(Value::as_str)
-        .unwrap_or("about:blank");
     if !homepage.is_empty() && homepage != "about:blank" {
-        tab.navigate(homepage).await?;
+        tab.navigate(&homepage).await?;
     }
 
     // Background heartbeat writer task
@@ -465,6 +477,8 @@ async fn main() -> Result<()> {
     let mut last_url = String::new();
     let mut last_paused_state = false;
     let mut cf_notified_url = String::new();
+    let mut handed_off = false;
+    let mut active_site = None;
     let mut refresh_state = RefreshGateState::default();
 
     // Allow the dashboard to stop an instance even during long CDP or OCR waits.
@@ -486,6 +500,12 @@ async fn main() -> Result<()> {
 
             let (url, closed) = nodriver_current_url(&tab).await;
             if closed {
+                if tab.target_id() != browser.main_tab.target_id() && !browser.main_tab.is_closed() {
+                    tab = browser.main_tab.clone();
+                    last_url.clear();
+                    apply_blocked_urls(&tab, &config).await;
+                    continue;
+                }
                 break;
             }
 
@@ -494,19 +514,34 @@ async fn main() -> Result<()> {
             }
 
             let is_paused = check_and_handle_pause();
-            if is_paused && !last_paused_state {
-                util::log_line("BOT Paused.");
+            if is_paused != last_paused_state {
+                util::log_line(if is_paused { "已暫停。" } else { "已繼續執行。" });
             }
             last_paused_state = is_paused;
 
             if url != last_url {
-                util::log_line(&url);
-                write_last_url_to_file(&url);
+                active_site = platform_for(&url);
+                let safe_url = display_url(&url);
+                util::log_line(&safe_url);
+                write_last_url_to_file(&safe_url);
+                if is_paused && active_site == Some(Platform::Tixcraft)
+                    && url::Url::parse(&url).is_ok_and(|u| u.path().trim_end_matches('/') == "/ticket/checkout")
+                {
+                    util::log_line("[TIXCRAFT] 暫停期間已到達結帳頁，請手動確認訂單。");
+                }
                 cf_notified_url.clear();
+                handed_off = false;
                 last_url = url.clone();
+                if let Some(platform) = active_site.filter(|p| p.manual_checkout(&url)) {
+                    let label = format!("{platform:?}");
+                    util::log_line(&format!("[{label}] 已到達結帳頁，請手動確認並完成付款。"));
+                    send_discord_notification(&config, "order", &label);
+                    send_telegram_notification(&config, "order", &label);
+                    handed_off = true;
+                    if args.exit_on_checkout { break; }
+                }
             }
-
-            if is_paused {
+            if is_paused || handed_off {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -516,25 +551,44 @@ async fn main() -> Result<()> {
                 continue;
             }
 
-            // Read-only Cloudflare challenge detection (never bypasses; informs user)
-            if cf_notified_url != url && detect_cloudflare_challenge(&tab).await {
-                cf_notified_url = url.clone();
-                util::log_line(
-                    "[CLOUDFLARE] Challenge page detected. Please complete verification manually in Chrome.",
-                );
+            let Some(site) = active_site else { continue };
+            if site == Platform::Ticketplus && !ticketplus.ready(&url) {
+                continue;
+            }
+            if detect_cloudflare_challenge(&tab).await {
+                if cf_notified_url != url {
+                    cf_notified_url = url.clone();
+                    util::log_line("[CLOUDFLARE] 請在瀏覽器手動完成驗證。");
+                }
+                continue;
+            }
+            if site == Platform::Tixcraft {
+                let done = nodriver_tixcraft_main(&tab, &url, &config, &mut tixcraft_state).await;
+                if done && args.exit_on_checkout {
+                    break;
+                }
                 continue;
             }
 
-            // Platform URL router (Phase 1: TixCraft family)
-            let is_tixcraft_family = url.contains("tixcraft.com")
-                || url.contains("indievox.com")
-                || url.contains("ticketmaster.");
-
-            if is_tixcraft_family {
-                let checkout_done =
-                    nodriver_tixcraft_main(&tab, &url, &config, &mut tixcraft_state).await;
-                if checkout_done && args.exit_on_checkout {
-                    break;
+            match native.tick(site, &url, &tab, &config).await {
+                Outcome::Continue | Outcome::Deferred => {}
+                Outcome::Checkout => {
+                    handed_off = true;
+                    if site == Platform::Ticketplus {
+                        ticketplus.completed = true;
+                    }
+                    let label = format!("{site:?}");
+                    send_discord_notification(&config, "order", &label);
+                    send_telegram_notification(&config, "order", &label);
+                    util::log_line(&format!("[{site:?}] 請確認訂單，付款須手動完成。"));
+                    if args.exit_on_checkout { break; }
+                }
+                Outcome::Switch(target) => {
+                    if let Ok(next) = browser.page_by_id(&target).await {
+                        tab = next;
+                        last_url.clear();
+                        apply_blocked_urls(&tab, &config).await;
+                    }
                 }
             }
         }
@@ -560,6 +614,15 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_omits_login_parameters() {
+        assert_eq!(
+            display_url("https://demo:example@www.facebook.com/login.php?next=private#fragment"),
+            "https://www.facebook.com/login.php"
+        );
+        assert_eq!(display_url("data:text/plain,example"), "data:");
+    }
 
     #[test]
     fn network_options_are_independent() {

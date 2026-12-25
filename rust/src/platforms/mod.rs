@@ -1,6 +1,19 @@
-//! Platform automation modules (strictly isolated from each other).
-//!
-//! Phase 1 implements `tixcraft` (tixcraft.com / indievox.com / ticketmaster.* family).
-//! Additional platform modules can be added here following the same state-machine pattern.
-
+//! 平台入口與原生 CDP 主迴圈。
+pub mod native;
+pub mod router;
 pub mod tixcraft;
+
+mod cityline;
+mod facebook;
+mod famiticket;
+mod fansigo;
+mod funone;
+mod hkticketing;
+mod ibon;
+mod kham;
+mod kktix;
+mod melon;
+mod ticketplus;
+
+#[cfg(test)]
+mod offline;

@@ -1,0 +1,402 @@
+[
+  {
+    "tag": "F1",
+    "url": "https://www.famiticket.com.tw/Sales/Home/Index/mock",
+    "html": "<table class=session__list><tr><td>night<button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">立即購買</button></td></tr></table>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "F2",
+    "url": "https://www.famiticket.com.tw/Sales/Home/Index/mock",
+    "html": "<div class=area-list><a class=area onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Blue 剩餘 4</a></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "F3",
+    "url": "https://www.famiticket.com.tw/Sales/Home/Index/mock",
+    "html": "<div class=ticket__title>選擇票種</div><div class=ticket>Blue<select id=q><option>0</option><option>2</option></select></div><button class=ts-opts__auto onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">電腦配位</button>",
+    "expect": "q.value==='2' && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "F4",
+    "url": "https://www.famiticket.com.tw/Sales/Home/Index/mock",
+    "html": "<div class=ticket>三人票<select><option>0</option><option>3</option></select></div><div class=ticket__title>選擇票種</div><div class=ticket>Blue<select id=q><option>0</option><option>2</option></select></div><button class=ts-opts__auto onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">電腦配位</button><input class=ts-note__check type=checkbox>",
+    "expect": "q.value==='2' && document.body.dataset.go==='1'",
+    "keyword": "",
+    "ticks": 12
+  },
+  {
+    "tag": "F5",
+    "url": "https://www.famiticket.com.tw/Sales/Home/Index/mock",
+    "html": "<div class=ticket__title>選擇票種</div><div class=ticket>Blue<select id=q><option>0</option><option>2</option></select></div><button class=ts-opts__auto onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">電腦配位</button><input class=ts-note__check type=checkbox>",
+    "expect": "q.value==='2' && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I1",
+    "url": "https://ticket.ibon.com.tw/Event/10/20",
+    "html": "<table class=table><tr><td></td><td><a onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Blue</a></td><td>200</td><td>6</td></tr></table>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I2",
+    "url": "https://ticket.ibon.com.tw/EventBuy/10/20/30",
+    "html": "<table class=rwdtable><tr><td>Blue</td><td><select id=q class=form-control-sm><option>0</option><option>2</option></select></td></tr></table><a id=ctl00_ContentPlaceHolder1_A2 onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</a>",
+    "expect": "q.value==='2' && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I3",
+    "url": "https://tour.ibon.com.tw/event/11/options",
+    "html": "<select id=input-qty><option>0</option><option>2</option></select><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">加入訂購</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I4",
+    "url": "https://ticket.ibon.com.tw/application/UTK02/UTK0201_000.aspx?PERFORMANCE_ID=10&PRODUCT_ID=20",
+    "html": "<table class=table><tr><td></td><td><a onclick=\"document.body.id=1\">Blue</a></td><td>2100</td><td>1</td></tr><tr><td></td><td><a onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Blue</a></td><td>2100</td><td>8</td></tr></table>",
+    "expect": "document.body.dataset.go==='1' && !document.body.id",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "T1",
+    "url": "https://ticketplus.com.tw/order/a/b",
+    "html": "<div class=\"row py-1 py-md-4\">Blue<div class=count-button><button><i class=mdi-minus></i></button><span id=amount>0</span><button onclick=\"amount.innerText=Number(amount.innerText)+1\"><i class=mdi-plus>+</i></button></div></div><div class=order-footer><label><input type=checkbox id=promo>訂閱行銷電子報</label><label><input type=checkbox id=terms>同意購票條款</label><button class=nextBtn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button></div>",
+    "expect": "!promo.checked && terms.checked && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "T2",
+    "url": "https://ticketplus.com.tw/order/a/b",
+    "html": "<div class=\"row py-1 py-md-4\">Blue<div class=count-button><button><i class=mdi-minus></i></button><span id=amount>0</span><button onclick=\"amount.innerText=Number(amount.innerText)+1\"><i class=mdi-plus>+</i></button></div></div><div class=order-footer><button class=v-btn--has-bg onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "T3",
+    "url": "https://ticketplus.com.tw/order/a/b",
+    "html": "<div class=\"row py-1 py-md-4\">Blue<div class=count-button><button><i class=mdi-minus></i></button><span id=amount>0</span><button onclick=\"amount.innerText=Number(amount.innerText)+1\"><i class=mdi-plus>+</i></button></div></div><button class=\"nextBtn disabledBtn\" onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "amount.innerText==='2' && !document.body.dataset.go",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "C1",
+    "url": "https://venue.cityline.com.hk/utsvInternet/mock/performance?perfId=1",
+    "html": "<div class=form-check><span class=price-degree>Red</span><span class=price-num>499</span><span class=price-limited>Blue</span><input id=bad name=z type=radio></div><div class=form-check><span class=price-degree>Blue</span><span class=price-num>799</span><input type=radio id=good name=z></div><select id=q class=select-num><option>0</option><option>2</option></select><button id=expressPurchaseBtn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button>",
+    "expect": "good.checked && !bad.checked && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "C2",
+    "url": "https://venue.cityline.com.hk/utsvInternet/mock/performance?perfId=1",
+    "html": "<div class=form-check><span class=price-degree>Blue</span><span class=price-num>799</span><input type=radio id=good name=z></div><select id=q class=select-num><option>0</option><option>2</option></select><button class=btn-next onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "H1",
+    "url": "https://hkt.hkticketing.com/hant/#/allEvents/detail/selectTicket",
+    "html": "<div class=levelItem___rPZ55 onclick=\"this.classList.add('selected')\">Blue</div><div class=buyNum___a5xrK><span>-</span><span id=count>0</span><span onclick=\"count.innerText=Number(count.innerText)+1\">+</span></div><div class=btnWrapper___demo><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Buy Now</button></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "H2",
+    "url": "https://hkt.hkticketing.com/en/#/allEvents/detail/selectTicket",
+    "html": "<div class=levelItem___rPZ55 onclick=\"this.classList.add('selected')\">Blue</div><div class=buyNum___a5xrK><span>-</span><span id=count>0</span><span onclick=\"count.innerText=Number(count.innerText)+1\">+</span></div><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "G1",
+    "url": "https://go.fansi.me/tickets/show/42",
+    "html": "<li class=list-none><h3>Blue</h3><div><button>-</button><span id=q>0</span><button onclick=\"q.innerText=Number(q.innerText)+1\">+</button></div></li><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next (2)</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "G2",
+    "url": "https://go.fansi.me/tickets/show/42",
+    "html": "<li class=list-none><h3>Blue</h3><div><button>-</button><span id=q>0</span><button onclick=\"q.innerText=Number(q.innerText)+1\">+</button></div></li><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Submit</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "U1",
+    "url": "https://tickets.funone.io/purchase_choose_ticket_no_map/demo",
+    "html": "<div class=ticket_info>Blue<button>-</button><input type=text id=n value=0><button onclick=\"n.value=Number(n.value)+1\">+</button></div><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Confirm</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "U2",
+    "url": "https://tickets.funone.io/purchase_choose_ticket_no_map/demo",
+    "html": "<div class=ticket_info>Blue<button>-</button><input type=text id=n value=0><button onclick=\"n.value=Number(n.value)+1\">+</button></div><div class=checkbox_block><div class=checkbox id=custom onclick=\"this.classList.add('checked')\">同意條款</div></div><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "custom.classList.contains('checked') && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "M1",
+    "url": "https://tkglobal.melon.com/reservation/popup/stepTicket.htm",
+    "html": "<select id=q><option>0</option><option>2</option></select><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "M2",
+    "url": "https://tkglobal.melon.com/reservation/popup/stepTicket.htm",
+    "html": "<select id=ticketQty><option>0</option><option>2</option></select><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">다음</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "M3",
+    "url": "https://tkglobal.melon.com/reservation/popup/stepTicket.htm",
+    "html": "<select id=ticketQty><option>0</option><option>1</option></select><div class=on><button id=nextPayment onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "K1",
+    "url": "https://ticket.com.tw/application/UTK02/UTK0204_.aspx?PERFORMANCE_ID=10&PRODUCT_ID=20",
+    "html": "<input type=button value=BUY_TYPE_2 onclick=\"document.body.id=1\"><li class=main onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Blue</li>",
+    "expect": "document.body.id==='1' && document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "K2",
+    "url": "https://tix.ctbcsports.com/application/UTK02/UTK0204_.aspx",
+    "html": "<table class=f1><tr class=saleTr onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\"><td data-title=\"票區\">Blue</td><td data-title=\"票價\">2000</td><td data-title=\"空位\">5</td></tr></table>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "C3",
+    "url": "https://venue.cityline.com.hk/utsvInternet/mock/performance?perfId=1",
+    "html": "<div class=form-check><span class=price-degree>Blue</span><span class=price-num>799</span><input type=radio id=good name=z></div><select id=q class=select-num><option>0</option><option>2</option></select><button id=expressPurchaseBtn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "H3",
+    "url": "https://hkt.hkticketing.com/hant/#/allEvents/detail/selectTicket",
+    "html": "<div class=levelItem___rPZ55 onclick=\"this.classList.add('selected')\">Blue</div><div class=buyNum___a5xrK><span>-</span><span id=count>0</span><span onclick=\"count.innerText=Number(count.innerText)+1\">+</span></div><div class=btnWrapper___demo><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "G3",
+    "url": "https://go.fansi.me/tickets/show/42",
+    "html": "<li class=list-none><h3>Blue</h3><div><button>-</button><span id=q>0</span><button onclick=\"q.innerText=Number(q.innerText)+1\">+</button></div></li><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "U3",
+    "url": "https://tickets.funone.io/purchase_choose_ticket_no_map/demo",
+    "html": "<div class=ticket_info>Blue<button>-</button><input type=text id=n value=0><button onclick=\"n.value=Number(n.value)+1\">+</button></div><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "T4",
+    "url": "https://ticketplus.com.tw/order/a/b",
+    "html": "<div class=\"row py-1 py-md-4\">Blue<div class=count-button><button><i class=mdi-minus></i></button><span id=amount>0</span><button onclick=\"amount.innerText=Number(amount.innerText)+1\"><i class=mdi-plus>+</i></button></div></div><button class=nextBtn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "M4",
+    "url": "https://tkglobal.melon.com/reservation/popup/stepTicket.htm",
+    "html": "<select id=ticketQty><option>0</option><option>2</option></select><div class=on><button id=nextPayment onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I5",
+    "url": "https://ticket.ibon.com.tw/EventBuy/10/20/30",
+    "html": "<table class=rwdtable><tr><td>Blue</td><td><select id=q class=form-control-sm><option>0</option><option>2</option></select></td></tr></table><a id=AddShopingCart onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</a>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I6",
+    "url": "https://ticket.ibon.com.tw/application/UTK02/UTK0203_.aspx",
+    "html": "<input type=checkbox id=agreen><a class=\"btn btn-pink continue\" onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">繼續</a>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "T5",
+    "url": "https://ticketplus.com.tw/order/a/b",
+    "html": "<div class=seats-area><div class=v-expansion-panel><div class=v-expansion-panel-header onclick=\"this.parentElement.classList.add('v-expansion-panel--active')\">Blue</div><div class=\"row py-1 py-md-4\">Blue<div class=count-button><button><i class=mdi-minus></i></button><span id=amount>0</span><button onclick=\"amount.innerText=Number(amount.innerText)+1\"><i class=mdi-plus>+</i></button></div></div></div></div><button class=nextBtn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "document.body.dataset.go==='1' && !!document.querySelector('.v-expansion-panel--active')",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "H4",
+    "url": "https://premier.ticketek.com.au/events/demo/performances/1/tickets",
+    "html": "<ul class=seatarea><li><a onclick=\"document.body.id='best'\">Best Available</a></li><li><a onclick=\"document.body.id='zone'\">Blue</a></li></ul><select id=q class=shortSelect><option>0</option><option>2</option></select><div id=continueBar><div class=chooseTicketsOfferDiv><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button></div></div>",
+    "expect": "document.body.dataset.go==='1' && document.body.id==='zone'",
+    "keyword": "",
+    "ticks": 12
+  },
+  {
+    "tag": "K3",
+    "url": "https://tickets.udnfunlife.com/application/UTK02/UTK0222_02.aspx",
+    "html": "<div class=\"yd_lightbox active\"><input id=QRY2 class=yd_counterNum value=0></div>",
+    "expect": "QRY2.value==='2'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "K4",
+    "url": "https://tix.fubonbraves.com/application/UTK02/UTK0201_001.aspx?PERFORMANCE_ID=10",
+    "html": "<table><tr><td>Blue</td><td><input class=numbox id=AMOUNT value=0></td></tr></table>",
+    "expect": "AMOUNT.value==='2'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "K5",
+    "url": "https://tix.wdragons.com/application/UTK02/UTK0201_00.aspx",
+    "html": "<div id=PerformanceListTable><table class=ss><tr><td>night<button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Buy</button></td></tr></table></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "K6",
+    "url": "https://guardians.fami.life/application/UTK02/UTK0202_.aspx?PERFORMANCE_ID=1",
+    "html": "<table><tr><td>Red</td><td><input id=AMOUNT class=numbox value=0></td></tr><tr><td>Blue</td><td><input id=AMOUNT class=numbox value=0></td></tr></table>",
+    "expect": "document.querySelectorAll('#AMOUNT')[1].value==='2'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "T6",
+    "url": "https://ticketplus.com.tw/order/a/b",
+    "html": "<div class=seats-area><div class=v-expansion-panel><div class=v-expansion-panel-header>Blue</div></div></div><div class=\"row py-1 py-md-4\">Red<div class=count-button><button><i class=mdi-minus></i></button><span id=amount>0</span><button onclick=\"amount.innerText=Number(amount.innerText)+1\"><i class=mdi-plus>+</i></button></div></div><button class=nextBtn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</button>",
+    "expect": "!document.body.dataset.go && amount.innerText==='0'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "U4",
+    "url": "https://tickets.funone.io/purchase_choose_ticket/demo",
+    "html": "<div class=zone_box onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\"><span class=zone_name>Blue</span></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "G4",
+    "url": "https://go.fansi.me/events/show",
+    "html": "<a href=\"/tickets/show/10\" onclick=\"event.preventDefault();document.body.dataset.go=1\">night</a>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "H5",
+    "url": "https://ticketing.galaxymacau.com/events/demo/performances/1/tickets",
+    "html": "<ul class=seatarea><li><a onclick=\"document.body.id=1\">Blue</a></li></ul><select id=q class=shortSelect><option>0</option><option>2</option></select><div id=continueBar><div class=chooseTicketsOfferDiv><button onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Next</button></div></div>",
+    "expect": "document.body.dataset.go==='1' && document.body.id==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "I7",
+    "url": "https://ticket.ibon.com.tw/EventBuy/10/20/30",
+    "html": "<table class=rwdtable><tr><td>Blue</td><td><select id=q class=form-control-sm><option>0</option><option>2</option></select></td></tr></table><div id=ticket-wrap><a class=btn onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">下一步</a></div>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "M5",
+    "url": "https://tkglobal.melon.com/reservation/popup/stepSeat.htm",
+    "html": "<table><tbody id=divGradeSummary><tr id=gd1 onclick=\"document.body.id=1\"><td>Blue</td></tr></tbody></table><div class=list_area><ul><li id=li1 onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\">Blue</li></ul></div>",
+    "expect": "document.body.dataset.go==='1' && document.body.id==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "K7",
+    "url": "https://kham.com.tw/application/UTK02/UTK0201_000.aspx",
+    "html": "<button id=BUY_TYPE_1 onclick=\"window.buyC=1\">自行選位</button><button id=BUY_TYPE_2 onclick=\"window.buyC=2\">電腦配位</button><table id=salesTable><tr class=status_tr onclick=\"document.body.dataset.go=Number(document.body.dataset.go||0)+1\"><td>1</td><td>Blue</td><td>1,500</td><td>8</td></tr></table>",
+    "expect": "document.body.dataset.go==='1'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "X1",
+    "url": "https://tixcraft.com/ticket/area/mock/1",
+    "html": "<div class=zone><a onclick=\"document.body.id=1;location.hash=1\">Blue<font>剩餘 1</font></a><a onclick=\"document.body.id=2;location.hash=2\">Blue<font>剩餘 8</font></a></div>",
+    "expect": "document.body.id==='2'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "X2",
+    "url": "https://www.indievox.com/ticket/ticket/mock/1/2/3",
+    "html": "<table><tr><td><h4>Red</h4></td><td><select class=mobile-select id=r><option>0</option><option>2</option></select></td></tr><tr><td><h4>Blue</h4></td><td><select class=mobile-select id=b><option>0</option><option>2</option></select></td></tr></table>",
+    "expect": "r.value==='0' && b.value==='2'",
+    "keyword": "\"Blue\"",
+    "ticks": 12
+  },
+  {
+    "tag": "X3",
+    "url": "https://www.indievox.com/ticket/ticket/mock/1/2/4",
+    "html": "<table><tr><td><h4>Red</h4></td><td><select class=mobile-select id=r><option>0</option><option>2</option></select></td></tr><tr><td><h4>Blue</h4></td><td><select class=mobile-select id=b><option>0</option><option>2</option></select></td></tr></table>",
+    "expect": "r.value==='0' && b.value==='0'",
+    "keyword": "\"Green\"",
+    "ticks": 12
+  },
+  {
+    "tag": "X4",
+    "url": "https://tixcraft.com/ticket/ticket/mock/1/2/5",
+    "html": "<table><tr><td><h4>limited</h4></td><td><select class=mobile-select id=r><option>0</option><option>2</option></select></td></tr><tr><td><h4>limited</h4></td><td><select class=mobile-select id=b><option>0</option><option>2</option></select></td></tr></table>",
+    "expect": "r.value==='0' && b.value==='0'",
+    "keyword": "",
+    "ticks": 12
+  }
+]

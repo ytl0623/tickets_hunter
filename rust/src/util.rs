@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
 use rand::Rng;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -678,6 +678,1200 @@ pub fn yii_captcha_edit1(pred: &str, expected_hash: u64) -> Vec<String> {
     candidates
 }
 
+/// Strip the first and last Unicode scalar values of `s`.
+fn trim_outer_chars(s: &str) -> String {
+    let mut chars = s.chars();
+    let _ = chars.next();
+    let _ = chars.next_back();
+    chars.as_str().to_string()
+}
+
+/// Return true if every character is an ASCII letter or ASCII digit.
+/// Mirrors `src/util.py::is_all_alpha_or_numeric` (used to filter out CJK option labels).
+pub fn is_all_alpha_or_numeric(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_alphabetic() || c.is_ascii_digit())
+}
+
+/// Convert a sample hint string (e.g. `"Ab12"`) into a regex pattern.
+/// Mirrors `src/util.py::convert_string_to_pattern`.
+pub fn convert_string_to_pattern(my_str: &str, dynamic_length: bool) -> String {
+    if my_str.is_empty() {
+        return String::new();
+    }
+    let mut formatted = String::new();
+    for ch in my_str.chars() {
+        if "()[]<>{}-".contains(ch) {
+            formatted.push('\\');
+            formatted.push(ch);
+            continue;
+        }
+        if ch.is_ascii_uppercase() {
+            formatted.push_str("[A-Z]");
+        } else if ch.is_ascii_lowercase() {
+            formatted.push_str("[a-z]");
+        } else if ch.is_ascii_digit() {
+            formatted.push_str(r"[\d]");
+        }
+    }
+    if dynamic_length {
+        for _ in 0..10 {
+            formatted = formatted.replace("[A-Z][A-Z]", "[A-Z]");
+            formatted = formatted.replace("[a-z][a-z]", "[a-z]");
+            formatted = formatted.replace(r"[\d][\d]", r"[\d]");
+        }
+        formatted = formatted.replace("[A-Z]", "[A-Z]+");
+        formatted = formatted.replace("[a-z]", "[a-z]+");
+        formatted = formatted.replace(r"[\d]", r"[\d]+");
+    }
+    formatted
+}
+
+/// Detect whether the question explicitly asks to keep symbols/brackets in the answer.
+/// Mirrors `src/util.py::check_answer_keep_symbol`.
+pub fn check_answer_keep_symbol(captcha_text_div_text: &str) -> bool {
+    let mut tmp = captcha_text_div_text.to_string();
+    for (from, to) in [
+        ("也", "須"),
+        ("必須", "須"),
+        ("全都", "都"),
+        ("全部都", "都"),
+        ("一致", "相同"),
+        ("一樣", "相同"),
+        ("相等", "相同"),
+    ] {
+        tmp = tmp.replace(from, to);
+    }
+    if tmp.contains("符號須都相同") || tmp.contains("符號都相同") || tmp.contains("符號須相同")
+    {
+        return true;
+    }
+    for word in [
+        "含", "和", "與", "還有", "及", "以及", "需", "必須", "而且", "且", "一模",
+    ] {
+        tmp = tmp.replace(word, "");
+    }
+    tmp.contains("大小寫括號相同")
+}
+
+/// Normalize a verification question string before option/hint extraction.
+/// Mirrors `src/util.py::format_question_string`.
+pub fn format_question_string(
+    example_symbol: &str,
+    input_symbol: &str,
+    captcha_text_div_text: &str,
+) -> String {
+    let mut tmp = captcha_text_div_text.replace("  ", " ").replace('：', ":");
+    for stop in ["輸入法", "請問", "請將", "請在", "請以", "請回答", "請"] {
+        tmp = tmp.replace(stop, "");
+    }
+    tmp = tmp.replace("例如", example_symbol);
+    tmp = tmp.replace("如:", example_symbol);
+    tmp = tmp.replace("如為", &format!("{}為", example_symbol));
+    tmp = tmp.replace("舉例", example_symbol);
+    if !tmp.contains(example_symbol) {
+        tmp = tmp.replace('例', example_symbol);
+    }
+    tmp = tmp.replace("ex:", example_symbol);
+    tmp = tmp.replace("Ex:", example_symbol);
+
+    for symbol_if in ["假設", "如果", "若"] {
+        if tmp.contains(symbol_if) && tmp.contains("答案") {
+            tmp = tmp.replace("覺得", "").replace("認為", "");
+            tmp = tmp.replace(
+                &format!("{}你答案", symbol_if),
+                &format!("{}答案", example_symbol),
+            );
+            tmp = tmp.replace(
+                &format!("{}答案", symbol_if),
+                &format!("{}答案", example_symbol),
+            );
+        }
+    }
+
+    tmp = tmp.replace("填入", input_symbol);
+    tmp = tmp.replace('？', "?");
+    tmp = tmp.replace('（', "(").replace('）', ")");
+    tmp
+}
+
+/// Extract multiple-choice options from formatted question text (【A】/(A)/[A]/A)/etc.).
+/// Mirrors `src/util.py::guess_answer_list_from_multi_options`.
+pub fn guess_answer_list_from_multi_options(
+    tmp_text: &str,
+    config: Option<&Value>,
+) -> Vec<String> {
+    let debug = create_debug_logger(config);
+    let mut options_list: Vec<String> = Vec::new();
+    let mut matched_pattern = "";
+
+    let try_regex = |pattern: &str, text: &str| -> Vec<String> {
+        let Ok(re) = Regex::new(pattern) else {
+            return Vec::new();
+        };
+        let found: Vec<String> = re.find_iter(text).map(|m| m.as_str().to_string()).collect();
+        if found.len() <= 2 {
+            Vec::new()
+        } else {
+            found
+        }
+    };
+
+    let patterns: &[(&str, bool)] = &[
+        ("【.{1,4}】", tmp_text.contains('【') && tmp_text.contains('】')),
+        (r"\(.{1,4}\)", tmp_text.contains('(') && tmp_text.contains(')')),
+        (r"\[.{1,4}\]", tmp_text.contains('[') && tmp_text.contains(']')),
+        (r"\n.{1,4}\)", tmp_text.contains('\n') && tmp_text.contains(')')),
+        (r"\n.{1,4}\]", tmp_text.contains('\n') && tmp_text.contains(']')),
+        (r"\n.{1,4}】", tmp_text.contains('\n') && tmp_text.contains('】')),
+        (r"\n.{1,4}:", tmp_text.contains('\n') && tmp_text.contains(':')),
+    ];
+
+    for (pat, cond) in patterns {
+        if !options_list.is_empty() {
+            break;
+        }
+        if *cond {
+            let found = try_regex(pat, tmp_text);
+            if !found.is_empty() {
+                options_list = found;
+                matched_pattern = pat;
+            }
+        }
+    }
+
+    if options_list.is_empty()
+        && tmp_text.contains(' ')
+        && tmp_text.contains('?')
+        && ['.', ':', ')', ']', '>'].iter().any(|c| tmp_text.contains(*c))
+    {
+        let pat = r"[ /\n\|;\.\?]{1}.{1}[\.:)\]>]{1}.{2,3}";
+        let found = try_regex(pat, tmp_text);
+        if !found.is_empty() {
+            options_list = found
+                .into_iter()
+                .filter_map(|item| {
+                    let mut s = item.trim();
+                    for prefix in ['.', '?', '|', ';', '/'] {
+                        if let Some(rest) = s.strip_prefix(prefix) {
+                            s = rest;
+                        }
+                    }
+                    s.trim().chars().next().map(|c| c.to_string())
+                })
+                .collect();
+            matched_pattern = pat;
+        }
+    }
+
+    debug.log(&format!("matched pattern: {}", matched_pattern));
+    let is_trim_quota = !check_answer_keep_symbol(tmp_text);
+    debug.log(&format!("is_trim_quota: {}", is_trim_quota));
+
+    let mut return_list: Vec<String> = Vec::new();
+    if options_list.len() > 2 {
+        let mut is_all_same_len = true;
+        let mut len_counts: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let char_lens: Vec<usize> = options_list.iter().map(|s| s.chars().count()).collect();
+        for i in 0..char_lens.len() {
+            if i + 1 < char_lens.len() && char_lens[i] != char_lens[i + 1] {
+                is_all_same_len = false;
+            }
+            *len_counts.entry(char_lens[i]).or_insert(0) += 1;
+        }
+
+        if is_all_same_len {
+            for each_option in &options_list {
+                if each_option.chars().count() > 2 && is_trim_quota {
+                    return_list.push(trim_outer_chars(each_option));
+                } else {
+                    return_list.push(each_option.clone());
+                }
+            }
+        } else if let Some((&target_len, _)) = len_counts.iter().max_by_key(|&(_, count)| count) {
+            if target_len > 0 {
+                for each_option in &options_list {
+                    if each_option.chars().count() == target_len {
+                        if each_option.chars().count() > 2 && is_trim_quota {
+                            return_list.push(trim_outer_chars(each_option));
+                        } else {
+                            return_list.push(each_option.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if return_list.len() <= 2 {
+        return Vec::new();
+    }
+
+    let alnum_only: Vec<String> = return_list
+        .iter()
+        .filter(|item| is_all_alpha_or_numeric(item))
+        .cloned()
+        .collect();
+    if alnum_only.len() >= 3 {
+        return_list = alnum_only;
+    }
+
+    return_list
+}
+
+/// Extract option tokens wrapped in delimiter pairs when half-width ("半形") is requested.
+/// Mirrors `src/util.py::guess_answer_list_from_symbols`.
+pub fn guess_answer_list_from_symbols(captcha_text_div_text: &str) -> Vec<String> {
+    let tmp_text = captcha_text_div_text
+        .replace(['?', '？', '。'], " ");
+    if !tmp_text.contains("半形") {
+        return Vec::new();
+    }
+    let pairs = [
+        ("(", ")"),
+        ("[", "]"),
+        ("{", "}"),
+        (" ", ":"),
+        (" ", "."),
+        (" ", ")"),
+        (" ", "-"),
+    ];
+    for (left, right) in pairs {
+        if tmp_text.contains(left) && tmp_text.contains(right) {
+            let pat = format!(r"\{}[\w]+\{}", left, right);
+            if let Ok(re) = Regex::new(&pat) {
+                let matches: Vec<&str> = re.find_iter(&tmp_text).map(|m| m.as_str()).collect();
+                if matches.len() > 1 {
+                    let mut out = Vec::new();
+                    for opt in matches {
+                        if opt.chars().count() > 2 {
+                            let inner = trim_outer_chars(opt);
+                            if !inner.is_empty() {
+                                out.push(inner);
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Locate the bracketed official hint segment containing `symbol`.
+/// Mirrors `src/util.py::get_offical_hint_string_from_symbol`.
+pub fn get_offical_hint_string_from_symbol(
+    symbol: &str,
+    tmp_text: &str,
+    config: Option<&Value>,
+) -> String {
+    let debug = create_debug_logger(config);
+    if !tmp_text.contains(symbol) {
+        return String::new();
+    }
+    let bracket_patterns = [
+        ('【', '】', "【.*?】"),
+        ('(', ')', r"\(.*?\)"),
+        ('[', ']', r"\[.*?\]"),
+    ];
+    for (open, close, pat) in bracket_patterns {
+        if tmp_text.contains(open) && tmp_text.contains(close) {
+            if let Ok(re) = Regex::new(pat) {
+                for m in re.find_iter(tmp_text) {
+                    let hint = m.as_str();
+                    if hint.contains(symbol) {
+                        debug.log(&format!("official hint matched: {}", hint));
+                        return trim_outer_chars(hint);
+                    }
+                }
+            }
+        }
+    }
+    tmp_text.to_string()
+}
+
+/// Extract the numeric count character immediately preceding `target_symbol` in `tmp_text`.
+fn extract_hint_char_count(tmp_text: &str, target_symbol: &str) -> Option<(usize, usize, usize)> {
+    let star_idx = tmp_text.find(target_symbol)?;
+    let space_idx = tmp_text[star_idx..]
+        .find(' ')
+        .map(|rel| star_idx + rel)
+        .unwrap_or(tmp_text.len());
+    let prev_char = tmp_text[..star_idx].chars().next_back();
+    if let Some(ch) = prev_char {
+        if let Some(n) = chinese_numeric_to_int(ch) {
+            let adjusted_start = star_idx - ch.len_utf8();
+            return Some((adjusted_start, space_idx, n as usize));
+        }
+    }
+    Some((star_idx, space_idx, 0))
+}
+
+/// Internal hint extractor returning `(Option<Vec<String>>, official_hint_answer)`.
+/// `None` distinguishes a single example-only match from an empty match (used for permutation checks).
+fn guess_answer_list_from_hint_inner(
+    example_symbol: &str,
+    input_symbol: &str,
+    captcha_text_div_text: &str,
+    config: Option<&Value>,
+) -> (Option<Vec<String>>, String) {
+    let debug = create_debug_logger(config);
+    let tmp_text = format_question_string(example_symbol, input_symbol, captcha_text_div_text);
+
+    let my_question = if let Some(idx) = tmp_text.find('?') {
+        &tmp_text[..idx + '?'.len_utf8()]
+    } else if let Some(idx) = tmp_text.find('。') {
+        &tmp_text[..idx + '。'.len_utf8()]
+    } else {
+        tmp_text.as_str()
+    };
+
+    let mut official_hint = String::new();
+    let mut official_hint_answer = String::new();
+    let mut my_answer_formatted = String::new();
+
+    if tmp_text.contains("答案") && tmp_text.contains(input_symbol) {
+        official_hint = get_offical_hint_string_from_symbol(input_symbol, &tmp_text, config);
+        if !official_hint.is_empty() {
+            if let Some((_, right_part)) = official_hint.split_once(input_symbol) {
+                let right_owned = right_part.to_string();
+                if official_hint.len() == tmp_text.len() {
+                    official_hint = right_owned.clone();
+                }
+                let new_hint = find_continuous_text(&right_owned);
+                if !new_hint.is_empty() {
+                    official_hint_answer = new_hint;
+                }
+            }
+        }
+    }
+
+    if official_hint.is_empty() {
+        official_hint = get_offical_hint_string_from_symbol(example_symbol, &tmp_text, config);
+        if !official_hint.is_empty() {
+            if let Some((_, right_part)) = official_hint.split_once(example_symbol) {
+                let right_owned = right_part.to_string();
+                if official_hint.len() == tmp_text.len() {
+                    official_hint = right_owned.clone();
+                }
+                let new_hint = find_continuous_text(&right_owned);
+                if !new_hint.is_empty() {
+                    official_hint_answer = new_hint;
+                }
+            }
+        }
+    }
+
+    if !official_hint_answer.is_empty() {
+        if let Some((prefix, _)) = official_hint.split_once(&official_hint_answer) {
+            official_hint = prefix.to_string();
+        }
+    }
+
+    // Rule 4: "*" marker without parentheses
+    if official_hint.is_empty() {
+        if let Some(star_idx) = tmp_text.find('*') {
+            let after_star = star_idx + 1;
+            let end_idx = tmp_text[after_star..]
+                .find(' ')
+                .map(|rel| after_star + rel)
+                .unwrap_or(tmp_text.len());
+            official_hint = tmp_text[star_idx..end_idx].to_string();
+        }
+    }
+
+    // Merge next space-delimited block if it contains the example symbol
+    if !official_hint.is_empty() {
+        let target_sym = format!("{} ", official_hint);
+        if let Some(star_idx) = tmp_text.find(&target_sym) {
+            let next_start = star_idx + target_sym.len();
+            let next_end = tmp_text[next_start..]
+                .find(' ')
+                .map(|rel| next_start + rel)
+                .unwrap_or(tmp_text.len());
+            let next_block = &tmp_text[next_start..next_end];
+            if next_block.contains(example_symbol) {
+                official_hint.push(' ');
+                official_hint.push_str(next_block);
+            }
+        }
+    }
+
+    // Rule 5: explicit character-count prompts ("n個半形英文大寫", etc.)
+    if official_hint.is_empty() {
+        let count_rules: &[(&str, Option<char>, bool)] = &[
+            ("個半形英文大寫", Some('A'), false),
+            ("個英文大寫", Some('A'), false),
+            ("個半形英文小寫", Some('a'), false),
+            ("個英文小寫", Some('a'), false),
+            ("個英數半形字", None, true),
+            ("個半形", None, true),
+        ];
+        for &(sym, fill_ch, is_alnum_pat) in count_rules {
+            if let Some((start, end, count)) = extract_hint_char_count(&tmp_text, sym) {
+                if count > 0 {
+                    if let Some(ch) = fill_ch {
+                        official_hint_answer = ch.to_string().repeat(count);
+                    } else if is_alnum_pat {
+                        my_answer_formatted = r"[A-Za-z\d]".repeat(count);
+                    }
+                }
+                official_hint = tmp_text[start..end].to_string();
+            }
+        }
+    }
+
+    if !official_hint.is_empty() && !official_hint_answer.is_empty() {
+        debug.log(&format!("official_hint_answer: {}", official_hint_answer));
+        my_answer_formatted = convert_string_to_pattern(&official_hint_answer, true);
+    }
+
+    let mut my_options = tmp_text.clone();
+    if my_question.len() < tmp_text.len() {
+        my_options = my_options.replace(my_question, "");
+    }
+    if !official_hint.is_empty() {
+        my_options = my_options.replace(&official_hint, "");
+    }
+
+    // Rule 7: "ex:" in raw question text
+    if !official_hint.is_empty() && tmp_text.contains(example_symbol) {
+        let raw_lower = captcha_text_div_text.replace("Ex:", "ex:");
+        if let Some(idx) = raw_lower.find("ex:") {
+            let start = if idx > 0 {
+                raw_lower[..idx]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            my_options = raw_lower[start..].to_string();
+        }
+    }
+
+    let mut my_answer_delimitor: Option<char> = None;
+    if !my_answer_formatted.is_empty() {
+        if let Ok(re) = Regex::new(&my_answer_formatted) {
+            if let Some(m) = re.find(&my_options) {
+                let tail = &my_options[m.end()..];
+                if tail.chars().count() >= 2 {
+                    if let Some(ch) = tail.chars().next() {
+                        if ")].: }".contains(ch) {
+                            my_answer_delimitor = Some(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_trim_quota = !check_answer_keep_symbol(&tmp_text);
+    if my_answer_formatted.is_empty() {
+        return (Some(Vec::new()), official_hint_answer);
+    }
+
+    let new_pattern = if let Some(delim) = my_answer_delimitor {
+        format!("{}\\{}", my_answer_formatted, delim)
+    } else {
+        my_answer_formatted.clone()
+    };
+
+    let mut found: Vec<String> = Regex::new(&new_pattern)
+        .map(|re| re.find_iter(&my_options).map(|m| m.as_str().to_string()).collect())
+        .unwrap_or_default();
+
+    if found.len() == 1 {
+        found = Regex::new(&my_answer_formatted)
+            .map(|re| re.find_iter(&my_options).map(|m| m.as_str().to_string()).collect())
+            .unwrap_or_default();
+    }
+
+    if found.len() == 1 {
+        // Single match typically corresponds only to the example text itself.
+        return (None, official_hint_answer);
+    }
+
+    if is_trim_quota {
+        if let Some(delim) = my_answer_delimitor {
+            for item in &mut found {
+                *item = item.replace(delim, "");
+            }
+        }
+    }
+
+    (Some(found), official_hint_answer)
+}
+
+/// Generate all r-length permutations joined as strings (bounded to prevent combinatorial blowup).
+fn generate_joined_permutations(items: &[String], r: usize) -> Vec<String> {
+    if r == 0 || r > items.len() || items.len() > 8 || r > 5 {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    let mut used = vec![false; items.len()];
+    let mut current: Vec<&str> = Vec::with_capacity(r);
+
+    fn backtrack<'a>(
+        items: &'a [String],
+        r: usize,
+        used: &mut [bool],
+        current: &mut Vec<&'a str>,
+        results: &mut Vec<String>,
+    ) {
+        if current.len() == r {
+            results.push(current.concat());
+            return;
+        }
+        for i in 0..items.len() {
+            if !used[i] {
+                used[i] = true;
+                current.push(&items[i]);
+                backtrack(items, r, used, current, results);
+                current.pop();
+                used[i] = false;
+            }
+        }
+    }
+
+    backtrack(items, r, &mut used, &mut current, &mut results);
+    results
+}
+
+/// Guess candidate answers from a verification question using options, hints, permutations, and symbols.
+/// Mirrors `src/util.py::get_answer_list_by_question`.
+pub fn get_answer_list_by_question(
+    example_symbol: &str,
+    input_symbol: &str,
+    captcha_text_div_text: &str,
+    config: Option<&Value>,
+) -> Vec<String> {
+    let debug = create_debug_logger(config);
+    let tmp_text = format_question_string(example_symbol, input_symbol, captcha_text_div_text);
+
+    let mut return_list = guess_answer_list_from_multi_options(&tmp_text, config);
+    if !return_list.is_empty() {
+        debug.log(&format!(
+            "found, guess_answer_list_from_multi_options: {:?}",
+            return_list
+        ));
+    }
+
+    if return_list.is_empty() {
+        let (hint_list, _) = guess_answer_list_from_hint_inner(
+            example_symbol,
+            input_symbol,
+            captcha_text_div_text,
+            config,
+        );
+        return_list = hint_list.unwrap_or_default();
+    } else {
+        let (hint_list_2, official_hint_answer) = guess_answer_list_from_hint_inner(
+            example_symbol,
+            input_symbol,
+            captcha_text_div_text,
+            config,
+        );
+        let mut is_match_factorial = false;
+        let mut multiple = 0usize;
+        if hint_list_2.is_none()
+            && official_hint_answer.chars().count() >= 3
+            && return_list.len() >= 3
+        {
+            let first_len = return_list[0].chars().count();
+            if first_len > 0 {
+                multiple = official_hint_answer.chars().count() / first_len;
+                if multiple >= 3 {
+                    is_match_factorial = true;
+                }
+            }
+        }
+        if is_match_factorial {
+            let order_keywords = [
+                "排列", "排序", "依序", "順序", "遞增", "遞減", "升冪", "降冪", "新到舊",
+                "舊到新", "小到大", "大到小", "高到低", "低到高",
+            ];
+            is_match_factorial = order_keywords.iter().any(|kw| tmp_text.contains(kw));
+        }
+        if is_match_factorial {
+            let perms = generate_joined_permutations(&return_list, multiple);
+            if !perms.is_empty() {
+                return_list = perms;
+            }
+        }
+    }
+
+    if return_list.is_empty() {
+        return_list = guess_answer_list_from_symbols(captcha_text_div_text);
+        if !return_list.is_empty() {
+            debug.log(&format!(
+                "found, guess_answer_list_from_symbols: {:?}",
+                return_list
+            ));
+        }
+    }
+
+    return_list
+}
+
+/// Parse a KKTIX web date string (e.g. `"2026/05/01 19:30"` or `"2026/05/01(五) 19:30"`)
+/// into the answer format requested by a date verification question.
+/// Mirrors `src/util.py::get_answer_string_from_web_date`.
+pub fn get_answer_string_from_web_date(
+    example_symbol: &str,
+    input_symbol: &str,
+    web_datetime: Option<&str>,
+    captcha_text_div_text: &str,
+    config: Option<&Value>,
+) -> Option<String> {
+    let debug = create_debug_logger(config);
+    let raw_web = web_datetime?.trim();
+    if raw_web.is_empty() {
+        return None;
+    }
+
+    let is_date_q = (captcha_text_div_text.contains("半形")
+        && captcha_text_div_text.contains('字')
+        && [
+            "演出日期",
+            "活動日期",
+            "表演日期",
+            "開始日期",
+            "演唱會日期",
+            "展覽日期",
+            "音樂會日期",
+        ]
+        .iter()
+        .any(|kw| captcha_text_div_text.contains(kw)))
+        || captcha_text_div_text.contains("the date of the show you purchased");
+
+    if !is_date_q {
+        return None;
+    }
+
+    let formatted = format_question_string(example_symbol, input_symbol, captcha_text_div_text);
+    let mut fmt_str: Option<&str> = None;
+
+    if formatted.contains("4位半形") {
+        fmt_str = Some("%m%d");
+    }
+
+    if fmt_str.is_none() {
+        if let Some((_, after_ex)) = formatted.split_once(example_symbol) {
+            if let Some((_, after_in)) = after_ex.split_once(input_symbol) {
+                let num_text = find_continuous_number(after_in);
+                let pat = convert_string_to_pattern(&num_text, false);
+                if pat == r"[\d][\d][\d][\d][\d][\d][\d][\d]" {
+                    fmt_str = Some("%Y%m%d");
+                } else if pat == r"[\d][\d][\d][\d]" {
+                    fmt_str = Some("%m%d");
+                }
+            } else {
+                // Also support direct "範例：0501" or "範例：20260501" without second "輸入"
+                let num_text = find_continuous_number(after_ex);
+                let pat = convert_string_to_pattern(&num_text, false);
+                if pat == r"[\d][\d][\d][\d][\d][\d][\d][\d]" {
+                    fmt_str = Some("%Y%m%d");
+                } else if pat == r"[\d][\d][\d][\d]" {
+                    fmt_str = Some("%m%d");
+                }
+            }
+        }
+    }
+
+    if fmt_str.is_none() {
+        let cur_year = Local::now().year();
+        for guess_year in (cur_year - 4)..=(cur_year + 2) {
+            let year_str = guess_year.to_string();
+            if let Some(idx) = formatted.find(&year_str) {
+                let mut hint = &formatted[idx..];
+                if let Some((_, right)) = hint.split_once(example_symbol) {
+                    hint = right;
+                }
+                for delim in ['，', '。', ' '] {
+                    if let Some((left, _)) = hint.split_once(delim) {
+                        hint = left;
+                    }
+                }
+                let hint = hint.trim_end_matches([')', '(', '.', '。', '）', '（', '[', ']']);
+                let pat = convert_string_to_pattern(hint, false);
+                if pat == r"[\d][\d][\d][\d][\d][\d][\d][\d]" {
+                    fmt_str = Some("%Y%m%d");
+                } else if hint.contains('/') {
+                    let parts: Vec<&str> = hint.split('/').collect();
+                    if parts.len() == 3
+                        && parts[0].len() == 4
+                        && parts[1].len() == 2
+                        && parts[2].len() == 2
+                        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        fmt_str = Some("%Y/%m/%d");
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let fmt = fmt_str?;
+    // Extract YYYY/MM/DD from strings like "2026/05/01 19:30" or "2026/05/01(五) 19:30"
+    let date_part = raw_web
+        .split([' ', '(', '（'])
+        .next()
+        .unwrap_or(raw_web)
+        .trim();
+    let parsed = NaiveDate::parse_from_str(date_part, "%Y/%m/%d").ok()?;
+    let ans = parsed.format(fmt).to_string();
+    debug.log(&format!("web date_time answer: {}", ans));
+    Some(ans)
+}
+
+/// Parse a KKTIX web date/time string (e.g. `"2026/05/01 19:30 (+0800)"`)
+/// into the answer format requested by a time verification question.
+/// Mirrors `src/util.py::get_answer_string_from_web_time`.
+pub fn get_answer_string_from_web_time(
+    example_symbol: &str,
+    input_symbol: &str,
+    web_datetime: Option<&str>,
+    captcha_text_div_text: &str,
+    config: Option<&Value>,
+) -> Option<String> {
+    let debug = create_debug_logger(config);
+    let raw_web = web_datetime?.trim();
+    if raw_web.is_empty() {
+        return None;
+    }
+
+    let is_time_q = captcha_text_div_text.contains("半形")
+        && [
+            "演出時間",
+            "表演時間",
+            "開始時間",
+            "演唱會時間",
+            "展覽時間",
+            "音樂會時間",
+            "the time of the show you purchased",
+        ]
+        .iter()
+        .any(|kw| captcha_text_div_text.contains(kw));
+
+    if !is_time_q {
+        return None;
+    }
+
+    let tmp_text = format_question_string(example_symbol, input_symbol, captcha_text_div_text);
+    let mut hint = tmp_text.as_str();
+    if let Some((_, right)) = hint.split_once(example_symbol) {
+        hint = right;
+    }
+    for delim in ['，', '。', ' '] {
+        if let Some((left, _)) = hint.split_once(delim) {
+            hint = left;
+        }
+    }
+    let hint = hint
+        .trim_start_matches([':', '：', '(', '（', '[', '【', ' '])
+        .trim_end_matches([')', '(', '.', '。', '）', '（', '[', ']', '】', ' ']);
+    let is_12h = tmp_text.contains("12小時");
+    let pat = convert_string_to_pattern(hint, false);
+    let fmt = if hint.contains(':') && pat == r"[\d][\d][\d][\d]" {
+        if is_12h { "%I:%M" } else { "%H:%M" }
+    } else if pat == r"[\d][\d][\d][\d]" {
+        if is_12h { "%I%M" } else { "%H%M" }
+    } else {
+        return None;
+    };
+
+    // Strip parenthesized weekday/timezone markers like "2026/05/01(五) 19:30 (+0800)"
+    let mut cleaned = String::with_capacity(raw_web.len());
+    let mut depth = 0usize;
+    for ch in raw_web.chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let joined = format!("{} {}", tokens[0], tokens[1]);
+    let parsed = NaiveDateTime::parse_from_str(&joined, "%Y/%m/%d %H:%M").ok()?;
+    let ans = parsed.format(fmt).to_string();
+    debug.log(&format!("web time answer: {}", ans));
+    Some(ans)
+}
+
+/// Parse a verification prompt string into a list of candidate answers.
+/// Mirrors `src/util.py::get_answer_list_from_question_string`.
+pub fn get_answer_list_from_question_string(
+    captcha_text_div_text: &str,
+    config: Option<&Value>,
+) -> Vec<String> {
+    get_answer_list_from_question_string_with_web_datetime(captcha_text_div_text, None, config)
+}
+
+/// Parse a verification prompt string with optional KKTIX event date/time context.
+pub fn get_answer_list_from_question_string_with_web_datetime(
+    captcha_text_div_text: &str,
+    web_datetime: Option<&str>,
+    config: Option<&Value>,
+) -> Vec<String> {
+    let debug = create_debug_logger(config);
+    const CONST_EXAMPLE_SYMBOL: &str = "範例";
+    const CONST_INPUT_SYMBOL: &str = "輸入";
+
+    let mut inferred_answer: Option<String> = None;
+
+    // Rule 1: 「...」 quoted instruction ("請在下方空白處輸入引號內文字：「DELIGHT」")
+    if captcha_text_div_text.contains('「')
+        && captcha_text_div_text.contains('」')
+        && ["空白", "輸入", "引號", "文字"]
+            .iter()
+            .all(|kw| captcha_text_div_text.contains(kw))
+    {
+        let temp = find_between(captcha_text_div_text, "「", "」")
+            .trim()
+            .to_string();
+        if !temp.is_empty() {
+            inferred_answer = Some(temp);
+        }
+    }
+
+    // Rule 2: Short single-line bracketed instruction ("請在下方空白處輸入括號內數字【一二三】")
+    if inferred_answer.is_none() {
+        let mut formatted = format_quota_string(captcha_text_div_text.trim());
+        for (from, to) in [
+            ("請輸入", "輸入"),
+            ("的", ""),
+            ("之內", "內"),
+            ("之中", "中"),
+            ("括弧", "括號"),
+            ("引號", "括號"),
+            ("括號中", "括號內"),
+            ("數字", "文字"),
+        ] {
+            formatted = formatted.replace(from, to);
+        }
+        if formatted.chars().count() <= 30
+            && !formatted.contains('\n')
+            && formatted.contains('【')
+            && formatted.contains('】')
+            && ["輸入", "括號", "文字"]
+                .iter()
+                .all(|kw| formatted.contains(kw))
+        {
+            let mut temp = find_between(&formatted, "【", "】")
+                .trim()
+                .replace(' ', "");
+            if !temp.is_empty() {
+                if captcha_text_div_text.contains("數字") {
+                    temp = normalize_chinese_numeric(&temp);
+                }
+                if !temp.is_empty() {
+                    inferred_answer = Some(temp);
+                }
+            }
+        }
+    }
+
+    // Rule 3: Convert Chinese numerals in brackets to Arabic numerals ("請將括弧內文字轉換為阿拉伯數字")
+    if inferred_answer.is_none() {
+        let mut formatted = format_quota_string(captcha_text_div_text.trim());
+        for (from, to) in [
+            ("請輸入", "輸入"),
+            ("的", ""),
+            ("之內", "內"),
+            ("之中", "中"),
+            ("括弧", "括號"),
+            ("引號", "括號"),
+            ("括號中", "括號內"),
+            ("修改", "轉換"),
+            ("調整", "轉換"),
+            ("改變", "轉換"),
+            ("改為", "轉換"),
+            ("置換", "轉換"),
+            ("換成", "轉換"),
+        ] {
+            formatted = formatted.replace(from, to);
+        }
+        if formatted.chars().count() <= 30
+            && !formatted.contains('\n')
+            && formatted.contains('【')
+            && formatted.contains('】')
+            && ["轉換", "數字", "文字"]
+                .iter()
+                .all(|kw| formatted.contains(kw))
+        {
+            let temp = find_between(&formatted, "【", "】")
+                .trim()
+                .replace(' ', "");
+            let converted = normalize_chinese_numeric(&temp);
+            if !converted.is_empty() {
+                inferred_answer = Some(converted);
+            }
+        }
+    }
+
+    // Rule 4: 【...】 with quote instruction ("請在下方空格輸入引號內文字【...】" / "半形...輸入...引號...字")
+    if inferred_answer.is_none()
+        && captcha_text_div_text.contains('【')
+        && captcha_text_div_text.contains('】')
+    {
+        let cond1 = captcha_text_div_text.contains('下')
+            && captcha_text_div_text.contains('空')
+            && captcha_text_div_text.contains(CONST_INPUT_SYMBOL)
+            && captcha_text_div_text.contains("引號")
+            && captcha_text_div_text.contains('字');
+        let cond2 = captcha_text_div_text.contains("半形")
+            && captcha_text_div_text.contains(CONST_INPUT_SYMBOL)
+            && captcha_text_div_text.contains("引號")
+            && captcha_text_div_text.contains('字');
+        if cond1 || cond2 {
+            let temp = find_between(captcha_text_div_text, "【", "】")
+                .trim()
+                .to_string();
+            if !temp.is_empty() {
+                inferred_answer = Some(temp);
+            }
+        }
+    }
+
+    // Rule 4b: KKTIX event date / time questions ("演出日期" / "演出時間")
+    if inferred_answer.is_none() {
+        inferred_answer = get_answer_string_from_web_date(
+            CONST_EXAMPLE_SYMBOL,
+            CONST_INPUT_SYMBOL,
+            web_datetime,
+            captcha_text_div_text,
+            config,
+        );
+    }
+    if inferred_answer.is_none() {
+        inferred_answer = get_answer_string_from_web_time(
+            CONST_EXAMPLE_SYMBOL,
+            CONST_INPUT_SYMBOL,
+            web_datetime,
+            captcha_text_div_text,
+            config,
+        );
+    }
+
+    // Rule 5: "name of event" with "(...ans:VALUE)"
+    if inferred_answer.is_none()
+        && captcha_text_div_text.contains("name of event")
+        && captcha_text_div_text.contains('(')
+        && captcha_text_div_text.contains(')')
+        && captcha_text_div_text.to_lowercase().contains("ans:")
+    {
+        if let Some(open_idx) = captcha_text_div_text.find('(') {
+            if let Some(colon_rel) = captcha_text_div_text[open_idx..].find(':') {
+                let val_start = open_idx + colon_rel + 1;
+                if let Some(close_rel) = captcha_text_div_text[val_start..].find(')') {
+                    let ans = captcha_text_div_text[val_start..val_start + close_rel].to_string();
+                    if !ans.is_empty() {
+                        inferred_answer = Some(ans);
+                    }
+                }
+            }
+        }
+    }
+
+    // Combined two-question guard: skip guessing when two separate questions are combined
+    let mut is_combine_two =
+        captcha_text_div_text.contains("第一題") && captcha_text_div_text.contains("第二題");
+    let has_two_word =
+        captcha_text_div_text.contains("二題") || captcha_text_div_text.contains("2題");
+    if has_two_word {
+        if (captcha_text_div_text.contains("Q1.") && captcha_text_div_text.contains("Q2."))
+            || (captcha_text_div_text.contains("Q1:") && captcha_text_div_text.contains("Q2:"))
+            || (captcha_text_div_text.contains("Q1 ") && captcha_text_div_text.contains("Q2 "))
+        {
+            is_combine_two = true;
+        }
+    }
+    if is_combine_two {
+        inferred_answer = None;
+    }
+
+    if let Some(ans) = inferred_answer {
+        debug.log(&format!("got an inferred_answer_string: {}", ans));
+        vec![ans]
+    } else if !is_combine_two {
+        let answers = get_answer_list_by_question(
+            CONST_EXAMPLE_SYMBOL,
+            CONST_INPUT_SYMBOL,
+            captcha_text_div_text,
+            config,
+        );
+        debug.log(&format!("guess answer list: {:?}", answers));
+        answers
+    } else {
+        debug.log("skip to guess answer because of combine question...");
+        Vec::new()
+    }
+}
+
+/// Guess candidate answers for a TixCraft `/ticket/verify/` prompt.
+/// Mirrors `src/util.py::guess_tixcraft_question` (and fixes Python's `[answer_list]` bug).
+pub fn guess_tixcraft_question(question_text: &str, config: Option<&Value>) -> Vec<String> {
+    let debug = create_debug_logger(config);
+    if question_text.is_empty() {
+        return Vec::new();
+    }
+    let formatted = format_quota_string(question_text);
+    debug.log(&format!("formated_html_text: {}", formatted));
+
+    if formatted.contains("輸入\"YES\"")
+        && (formatted.contains("已詳閱") || formatted.contains("請詳閱"))
+        && formatted.contains("同意")
+    {
+        return vec!["YES".to_string()];
+    }
+
+    if (formatted.contains("驗證碼") || formatted.contains("驗證欄位"))
+        && (formatted.contains("已詳閱") || formatted.contains("請詳閱"))
+        && formatted.contains("輸入【同意】")
+    {
+        return vec!["同意".to_string()];
+    }
+
+    get_answer_list_from_question_string(question_text, config)
+}
+
+fn parse_guess_string_items(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let wrapped = format!("[{}]", trimmed);
+    if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&wrapped) {
+        return arr
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .collect();
+    }
+    // Convenience fallback when a user hand-edited plain unquoted answers (e.g. "CODE1;CODE2")
+    if !trimmed.contains('"') && !trimmed.contains('[') && !trimmed.contains('{') {
+        let sep = if trimmed.contains(CONST_KEYWORD_DELIMITER) {
+            CONST_KEYWORD_DELIMITER
+        } else {
+            ','
+        };
+        return trimmed
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Read candidate answers from `advanced.user_guess_string` plus the per-instance online answer file.
+/// Mirrors `src/util.py::get_answer_list_from_user_guess_string`.
+pub fn get_answer_list_from_user_guess_string(
+    config: &Value,
+    online_answer_filename: &str,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    let local_raw = config
+        .get("advanced")
+        .and_then(|a| a.get("user_guess_string"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !local_raw.is_empty() {
+        result.extend(parse_guess_string_items(local_raw));
+    }
+
+    if !online_answer_filename.is_empty() {
+        let answer_path = get_instance_state_path(online_answer_filename);
+        if let Ok(contents) = fs::read_to_string(&answer_path) {
+            if let Some(first_line) = contents.lines().next() {
+                if !first_line.trim().is_empty() {
+                    result.extend(parse_guess_string_items(first_line));
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Extract first/last N characters from `answer_list` when the question asks for e.g. 末4碼 or 前6碼.
+/// Mirrors `src/util.py::extract_answer_by_question_pattern`.
+pub fn extract_answer_by_question_pattern(
+    answer_list: &[String],
+    question_text: &str,
+) -> Option<String> {
+    if answer_list.is_empty() || question_text.is_empty() {
+        return None;
+    }
+    let mut processed = question_text.to_string();
+    for (cn, digit) in [
+        ("一", "1"),
+        ("二", "2"),
+        ("三", "3"),
+        ("四", "4"),
+        ("五", "5"),
+        ("六", "6"),
+        ("七", "7"),
+        ("八", "8"),
+        ("九", "9"),
+        ("十", "10"),
+    ] {
+        processed = processed.replace(cn, digit);
+    }
+
+    for pat in [r"末(\d+)碼", r"後(\d+)碼", r"最後(\d+)碼", r"末(\d+)位"] {
+        if let Ok(re) = Regex::new(pat) {
+            if let Some(caps) = re.captures(&processed) {
+                if let Ok(n) = caps[1].parse::<usize>() {
+                    if n > 0 {
+                        for ans in answer_list {
+                            let chars: Vec<char> = ans.chars().collect();
+                            if chars.len() >= n {
+                                return Some(chars[chars.len() - n..].iter().collect());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for pat in [r"前(\d+)碼", r"首(\d+)碼", r"前(\d+)位"] {
+        if let Ok(re) = Regex::new(pat) {
+            if let Some(caps) = re.captures(&processed) {
+                if let Ok(n) = caps[1].parse::<usize>() {
+                    if n > 0 {
+                        for ans in answer_list {
+                            let chars: Vec<char> = ans.chars().collect();
+                            if chars.len() >= n {
+                                return Some(chars[..n].iter().collect());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,5 +1945,95 @@ mod tests {
             let v = get_reload_interval(&cfg, 0.0);
             assert!((2.0..=3.5).contains(&v));
         }
+    }
+
+    #[test]
+    fn test_guess_tixcraft_question_rules() {
+        // Rule: YES / 同意
+        assert_eq!(
+            guess_tixcraft_question("已詳閱上述注意事項並同意，請輸入\"YES\"", None),
+            vec!["YES"]
+        );
+        assert_eq!(
+            guess_tixcraft_question("請詳閱規定，驗證碼欄位輸入【同意】", None),
+            vec!["同意"]
+        );
+        // Rule: quoted text 「...」
+        assert_eq!(
+            guess_tixcraft_question("請在下方空白處輸入引號內文字：「DELIGHT」", None),
+            vec!["DELIGHT"]
+        );
+        // Rule: bracketed Chinese numeric conversion
+        assert_eq!(
+            guess_tixcraft_question("請將括弧內文字轉換為阿拉伯數字【貳零二六】", None),
+            vec!["2026"]
+        );
+        // Rule: multiple-choice options
+        let mc = "請問本場演唱會的日期為何？\n(A) 5/1\n(B) 5/2\n(C) 5/3\n(D) 5/4";
+        assert_eq!(guess_tixcraft_question(mc, None), vec!["A", "B", "C", "D"]);
+        // Rule: combined two questions skipped
+        let two_q = "第一題：請輸入(A) 第二題：請輸入(B)\n(A) 1 (B) 2 (C) 3";
+        assert!(guess_tixcraft_question(two_q, None).is_empty());
+    }
+
+    #[test]
+    fn test_user_guess_string_and_pattern_extraction() {
+        let cfg = json!({
+            "advanced": {
+                "user_guess_string": "\"ANS1\",\"ANS2\",123456"
+            }
+        });
+        let answers = get_answer_list_from_user_guess_string(&cfg, "");
+        assert_eq!(answers, vec!["ANS1", "ANS2", "123456"]);
+
+        let plain_cfg = json!({
+            "advanced": {
+                "user_guess_string": "CODEA;CODEB"
+            }
+        });
+        assert_eq!(
+            get_answer_list_from_user_guess_string(&plain_cfg, ""),
+            vec!["CODEA", "CODEB"]
+        );
+
+        let nums = vec!["0912345678".to_string()];
+        assert_eq!(
+            extract_answer_by_question_pattern(&nums, "請輸入手機末四碼"),
+            Some("5678".to_string())
+        );
+        assert_eq!(
+            extract_answer_by_question_pattern(&nums, "請輸入會員卡號前6碼"),
+            Some("091234".to_string())
+        );
+        assert_eq!(
+            extract_answer_by_question_pattern(&nums, "請問主題曲名稱"),
+            None
+        );
+
+        // KKTIX event date / time questions
+        assert_eq!(
+            get_answer_list_from_question_string_with_web_datetime(
+                "請問本場演出日期為何？請以4位半形數字輸入（如為2月30日，請輸入0230）",
+                Some("2026/05/09 19:30 (+0800)"),
+                None,
+            ),
+            vec!["0509"]
+        );
+        assert_eq!(
+            get_answer_list_from_question_string_with_web_datetime(
+                "請問本場演出時間為何？請以半形數字輸入（例如：1830）",
+                Some("2026/05/09(六) 19:30 (+0800)"),
+                None,
+            ),
+            vec!["1930"]
+        );
+        assert_eq!(
+            get_answer_list_from_question_string_with_web_datetime(
+                "請問本場演出時間為何？請以半形輸入（例如：18:30）",
+                Some("2026/05/09 19:30 (+0800)"),
+                None,
+            ),
+            vec!["19:30"]
+        );
     }
 }

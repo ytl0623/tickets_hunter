@@ -13,6 +13,13 @@
 
 ---
 
+## Rust 平台入口
+
+- `rust/src/platforms/router.rs` 的 `platform_for` 和 `start_url` 負責網域判斷及起始網址。
+- `rust/src/platforms/native.rs` 的 `Native::tick` 分派至同目錄的 `kktix.rs`、`ibon.rs`、`kham.rs`、`ticketplus.rs`、`famiticket.rs`、`cityline.rs`、`hkticketing.rs`、`funone.rs`、`fansigo.rs`、`melon.rs` 或 `facebook.rs`。各站 `*_main` 定義頁面步驟，由 Rust 共用邏輯比對關鍵字、核對 DOM 及控制重試。
+- `rust/src/platforms/tixcraft.rs` 處理拓元系列。預設建置不啟動 Python。
+- 平台清單、執行需求及離線測試見 [Rust 執行說明](../../rust/README.md)。
+
 ## 📘 標準功能架構定義
 
 完整的搶票程式標準功能定義請參考：**[搶票自動化標準功能定義](./ticket_automation_standard.md)**
