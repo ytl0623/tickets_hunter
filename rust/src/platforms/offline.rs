@@ -706,7 +706,50 @@ async fn check_extended_parity(tab: &CdpTab, defaults: &Value) -> Result<()> {
         "KHAM 售完更新票數後未點擊恢復票區"
     );
 
-    eprintln!("PASS 延伸驗證：Ticketmaster SG、UDN 快速購票、HKTicketing confirmOrder、KKTIX 會員代碼、FunOne 表單、Melon 座位圖與配送、KHAM 更新票數");
+    // 10. TicketPlus SeatArea panel header remaining-count decrement & hot-sale -> remaining transition
+    for (suffix, header_html, update_js) in [
+        (
+            "remain",
+            r#"Blue <small id=rem>剩餘 15</small> NT.3,500"#,
+            r#"rem.innerText='剩餘 '+(15-n);"#,
+        ),
+        (
+            "hotsale",
+            r#"Blue <span id=badge>熱賣中</span> NT.3,500"#,
+            r#"badge.innerText='剩餘 '+(21-n);"#,
+        ),
+    ] {
+        let tp_url = format!("https://ticketplus.com.tw/order/mock/{suffix}");
+        let tp_site = platform_for(&tp_url).unwrap();
+        let tp_html = format!(
+            r#"<div class=seats-area><div class=v-expansion-panel>
+                <button class=v-expansion-panel-header onclick="this.parentElement.classList.add('v-expansion-panel--active');content.style.display='block'">{header_html}</button>
+                <div id=content class=v-expansion-panel-content style=display:none>
+                  <div class="row no-gutters">VIP票 NT. 3,500
+                    <div class=count-button>
+                      <button><i class=mdi-minus></i></button>
+                      <div id=amount>0</div>
+                      <button onclick="const n=Number(amount.innerText)+1;amount.innerText=n;{update_js}next.disabled=false;next.classList.remove('disabledBtn')"><i class=mdi-plus>+</i></button>
+                    </div>
+                  </div>
+                </div>
+              </div></div>
+              <div class=order-footer><button id=next class="nextBtn disabledBtn" disabled onclick="document.body.dataset.go=Number(document.body.dataset.go||0)+1">下一步</button></div>"#
+        );
+        fixture(tab, &tp_url, &tp_html).await?;
+        for _ in 0..16 {
+            engine.tick(tp_site, &tp_url, tab, &cfg).await;
+            tokio::time::sleep(Duration::from_millis(65)).await;
+        }
+        ensure!(
+            tab.evaluate("amount.innerText==='2' && document.body.dataset.go==='1'")
+                .await?
+                == true,
+            "TicketPlus SeatArea 剩餘張數更新後未完成張數與下一步 ({suffix})"
+        );
+    }
+
+    eprintln!("PASS 延伸驗證：Ticketmaster SG、UDN 快速購票、HKTicketing confirmOrder、KKTIX 會員代碼、FunOne 表單、Melon 座位圖與配送、KHAM 更新票數、TicketPlus 票區餘票變動");
     Ok(())
 }
 

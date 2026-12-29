@@ -1036,11 +1036,12 @@ impl Native {
                         return Ok(Outcome::Deferred);
                     };
                     if r.detail=="panel" {
-                        if candidate.disabled || self.selected_labels.get(&idx).is_some_and(|name| name!=&candidate.label) {
+                        let stable = super::ticketplus::stable_panel_label(&candidate.label);
+                        if candidate.disabled || self.selected_labels.get(&idx).is_some_and(|name| name!=&stable) {
                             return Ok(Outcome::Deferred);
                         }
                         let pending=self.selected.insert(idx,candidate.i).is_some();
-                        self.selected_labels.entry(idx).or_insert_with(||candidate.label.clone());
+                        self.selected_labels.entry(idx).or_insert(stable);
                         if candidate.checked {
                             area_ready=true;
                             active_panel=Some(candidate.i);
@@ -1092,8 +1093,12 @@ impl Native {
                     };
                     if !r.control.is_empty() || r.detail.starts_with("rwd") {
                         // 票種重新排序時不沿用舊索引。
-                        let stable = row
-                            .label
+                        let source = if r.detail == "panel-quantity" {
+                            std::borrow::Cow::Owned(super::ticketplus::stable_panel_label(&row.label))
+                        } else {
+                            std::borrow::Cow::Borrowed(row.label.as_str())
+                        };
+                        let stable = source
                             .chars()
                             .filter(|c| !c.is_ascii_digit() && !c.is_whitespace())
                             .collect::<String>();
